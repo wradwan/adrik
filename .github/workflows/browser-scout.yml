@@ -47,6 +47,20 @@ jobs:
       - name: Answer-key check
         if: github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule == '30 10 * * 0') || (github.event_name == 'workflow_dispatch' && inputs.check)
         run: node scout.mjs --check
+      # Rule read-economy: what earlier runs learned about each site (unchanged pages, sites with no times) is kept here.
+      - name: Restore read history
+        if: (github.event_name == 'schedule' && github.event.schedule != '30 10 * * 0') || (github.event_name == 'workflow_dispatch' && !inputs.check)
+        uses: actions/cache/restore@v4
+        with:
+          path: scripts/browser-scout/.scout-state
+          key: scout-read-history-${{ github.run_id }}
+          restore-keys: scout-read-history-
       - name: Read mosques that still need times
         if: (github.event_name == 'schedule' && github.event.schedule != '30 10 * * 0') || (github.event_name == 'workflow_dispatch' && !inputs.check)
         run: node scout.mjs
+      - name: Save read history
+        if: always() && ((github.event_name == 'schedule' && github.event.schedule != '30 10 * * 0') || (github.event_name == 'workflow_dispatch' && !inputs.check))
+        uses: actions/cache/save@v4
+        with:
+          path: scripts/browser-scout/.scout-state
+          key: scout-read-history-${{ github.run_id }}

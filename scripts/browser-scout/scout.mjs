@@ -23,6 +23,7 @@
 // Auth: in GitHub Actions a GitHub OIDC token is used automatically; elsewhere set ADRIK_SCOUT_ADMIN_TOKEN.
 import { chromium } from "playwright";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 
 const API = process.env.ADRIK_SCOUT_URL ?? "https://fbowvnwytutltsdnjcxb.supabase.co/functions/v1/scout";
 // Public anon key (same one the web app ships); the function also requires a trusted caller.
@@ -350,6 +351,19 @@ try {
   }
   console.log(`Browser Scout: ${targets.length} mosque(s)`);
   let fails = 0;
+  // Rule account-errors: a Claude account problem (key refused, credit used up) fails every read the same way, so the run
+  // stops at the first one and ends red: GitHub then emails the owner, instead of a green run full of silent errors.
+  const ACCOUNT_ERR = /authentication_error|invalid x-api-key|credit balance|insufficient[_ ](quota|credits)|billing|permission_error|No auth credentials|Payment Required/i;
+  let accountError = null;
+  // Rule read-economy: what earlier runs learned about each site (kept between runs in the GitHub Actions cache).
+  // A page that has not changed since a read that stored several days of times is not sent to Claude again (for up to
+  // 7 days); a site whose last three reads gave no usable times is read once a week; at most SCOUT_MAX_CLAUDE reads
+  // go to Claude per run. The answer-key check and manual runs always read.
+  const ECONOMY = !flag("--check") && !flag("--dry") && !values("--id").length;
+  const STATE = process.env.SCOUT_STATE ?? ".scout-state/read-history.json";
+  const hist = ECONOMY ? JSON.parse(await readFile(STATE, "utf8").catch(() => "{}")) : {};
+  const MAX_CLAUDE = Number(process.env.SCOUT_MAX_CLAUDE ?? 60), DAY = 864e5;
+  let claudeCalls = 0, economySkips = 0, capReached = false;
   const verdict = (line, key, diffs, stale) => {
     if (stale) { record(key, "stale"); console.log(`${line}\n    ⚠ ${stale}`); return; }
     record(key, diffs.length ? "fail" : "pass");
@@ -364,6 +378,13 @@ try {
   let next = 0, skipped = 0;
   const readOne = async (t) => {
     const t0 = Date.now();
+    const h = hist[t.id];
+    if (ECONOMY && h) {
+      const last3 = (h.outcomes ?? []).slice(-3);
+      if (last3.length === 3 && last3.every((o) => o.kind !== "times") && Date.now() - Date.parse(last3[2].at) < 7 * DAY) {
+        economySkips++; console.log(`• ${t.name ?? t.website}: skipped — no usable times in its last 3 reads; next read after ${new Date(Date.parse(last3[2].at) + 7 * DAY).toISOString().slice(0, 10)} (rule read-economy)`); return;
+      }
+    }
     try {
       const cap = await captureLimited(browser, t.website);
       const live = (k) => k.mosque_id === t.id && !k.image && !k.doc;
@@ -385,7 +406,22 @@ try {
         console.log(`• ${t.website}: ${cap.text.length} chars, ${cap.images.length} image(s) [${cap.images.map((i) => i.why).join("; ")}] in ${Date.now() - t0} ms`);
         return;
       }
+      const hash = createHash("sha256").update(cap.text).update(cap.images.map((i) => i.data).join("|")).digest("hex");
+      if (ECONOMY) {
+        if (h?.hash === hash && h.multiDay && Date.now() - Date.parse(h.hashAt) < 7 * DAY) {
+          economySkips++; console.log(`• ${t.name ?? t.website}: unchanged since ${h.hashAt.slice(0, 10)}, when its times for the coming days were stored — not re-read (rule read-economy)`); return;
+        }
+        if (claudeCalls >= MAX_CLAUDE) { capReached = true; return; }
+        claudeCalls++;
+      }
       const res = await call({ mode: "ingest", mosque_id: t.id, url: t.website, text: cap.text, images: cap.images.map(({ media_type, data }) => ({ media_type, data })) });
+      if (ECONOMY) {
+        const kind = res.jumuah > 0 || (res.stored_as === "iqama" && res.rows + res.rules > 0) ? "times" : res.stored_as && res.stored_as !== "iqama" ? "held" : "none";
+        const e = (hist[t.id] ??= { outcomes: [] });
+        e.outcomes = [...e.outcomes, { at: new Date().toISOString(), kind }].slice(-5);
+        e.hash = hash; e.hashAt = new Date().toISOString();
+        e.multiDay = res.stored_as === "iqama" && (res.rules > 0 || res.rows >= 10);
+      }
       const line = `• ${t.name ?? t.id}: ${res.rows} rows, ${res.rules} rules, ${res.jumuah} jumu'ah, confidence ${res.confidence}, ${cap.images.length} image(s), ${Math.round((Date.now() - t0) / 1000)}s` +
         (res.stored_as && res.stored_as !== "iqama" ? ` — ${res.stored_as}` : "");
       if (flag("--check")) {
@@ -396,7 +432,10 @@ try {
           : key.expect === "held back" ? (res.stored_as === "iqama" && res.rows + res.rules > 0 ? ["adhan-only page was stored as iqama"] : []).concat(compare({ jumuah: key.jumuah }, res.resolved_today))
           : compare(key, res.resolved_today).concat(res.stored_as && res.stored_as !== "iqama" ? [`stored as ${res.stored_as}`] : []));
       } else console.log(line);
-    } catch (e) { fails++; console.log(`• ${t.name ?? t.website}: ERROR ${String(e).slice(0, 200)}`); }
+    } catch (e) {
+      if (ACCOUNT_ERR.test(String(e))) { accountError ??= `${t.name ?? t.website}: ${String(e).slice(0, 300)}`; next = targets.length; return; }
+      fails++; console.log(`• ${t.name ?? t.website}: ERROR ${String(e).slice(0, 200)}`);
+    }
   };
   await Promise.all(Array.from({ length: WORKERS }, async () => {
     while (next < targets.length) {
@@ -405,9 +444,18 @@ try {
     }
   }));
   if (skipped) console.log(`Browser Scout: time budget reached — ${skipped} left for the next run`);
+  if (ECONOMY) {
+    console.log(`Browser Scout: ${claudeCalls} read(s) sent to Claude, ${economySkips} skipped by rule read-economy${capReached ? `, Claude cap of ${MAX_CLAUDE} reached — the rest wait for the next run` : ""}`);
+    await mkdir(STATE.replace(/\/[^/]+$/, ""), { recursive: true }); await writeFile(STATE, JSON.stringify(hist));
+  }
+  if (accountError) {
+    console.log(`::error title=Claude account problem — no mosque was read::${accountError.replace(/\n/g, " ")}`);
+    console.log(`\nBrowser Scout stopped: Claude refused the Scout's API key or the account is out of credit. Every read would fail the same way.\nFix: in the Anthropic Console check the credit balance and create a new API key, then set it as the ANTHROPIC_API_KEY secret of the Supabase project (Edge Functions → Secrets).`);
+    process.exitCode = 1;
+  }
   // Fixtures: screenshots ("image") and timetable PDFs ("doc") a community member sent, re-read every check with all
   // the rules, writing nothing (dry run).
-  if (flag("--check")) for (const key of keys.keys.filter((k) => (k.image || k.doc) && chosen(k))) {
+  if (flag("--check") && !accountError) for (const key of keys.keys.filter((k) => (k.image || k.doc) && chosen(k))) {
     const t0 = Date.now();
     try {
       const res = key.image
