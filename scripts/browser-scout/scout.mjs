@@ -364,6 +364,7 @@ try {
   const hist = ECONOMY ? JSON.parse(await readFile(STATE, "utf8").catch(() => "{}")) : {};
   const MAX_CLAUDE = Number(process.env.SCOUT_MAX_CLAUDE ?? 60), DAY = 864e5;
   let claudeCalls = 0, economySkips = 0, capReached = false;
+  const spend = { reads: 0, escalated: 0, input: 0, output: 0, usd: 0 };   // rule model-tiers: what this run cost
   const verdict = (line, key, diffs, stale) => {
     if (stale) { record(key, "stale"); console.log(`${line}\n    ⚠ ${stale}`); return; }
     record(key, diffs.length ? "fail" : "pass");
@@ -422,7 +423,9 @@ try {
         e.hash = hash; e.hashAt = new Date().toISOString();
         e.multiDay = res.stored_as === "iqama" && (res.rules > 0 || res.rows >= 10);
       }
+      if (res.usage) { spend.reads++; spend.input += res.usage.input_tokens; spend.output += res.usage.output_tokens; spend.usd += res.usage.usd ?? 0; if ((res.usage.models ?? []).length > 1) spend.escalated++; }
       const line = `• ${t.name ?? t.id}: ${res.rows} rows, ${res.rules} rules, ${res.jumuah} jumu'ah, confidence ${res.confidence}, ${cap.images.length} image(s), ${Math.round((Date.now() - t0) / 1000)}s` +
+        (res.usage ? ` [${(res.usage.models ?? []).join(" → ")}, ${res.usage.input_tokens}+${res.usage.output_tokens} tokens, ≈$${(res.usage.usd ?? 0).toFixed(4)}]` : "") +
         (res.stored_as && res.stored_as !== "iqama" ? ` — ${res.stored_as}` : "");
       if (flag("--check")) {
         const d = res.resolved_today?.date, key = keyFor(d);
@@ -448,6 +451,7 @@ try {
     console.log(`Browser Scout: ${claudeCalls} read(s) sent to Claude, ${economySkips} skipped by rule read-economy${capReached ? `, Claude cap of ${MAX_CLAUDE} reached — the rest wait for the next run` : ""}`);
     await mkdir(STATE.replace(/\/[^/]+$/, ""), { recursive: true }); await writeFile(STATE, JSON.stringify(hist));
   }
+  if (spend.reads) console.log(`Browser Scout: Claude cost this run ≈ $${spend.usd.toFixed(3)} for ${spend.reads} read(s) (${spend.input} input + ${spend.output} output tokens; ${spend.escalated} sent on to the stronger model)`);
   if (accountError) {
     console.log(`::error title=Claude account problem — no mosque was read::${accountError.replace(/\n/g, " ")}`);
     console.log(`\nBrowser Scout stopped: Claude refused the Scout's API key or the account is out of credit. Every read would fail the same way.\nFix: in the Anthropic Console check the credit balance and create a new API key, then set it as the ANTHROPIC_API_KEY secret of the Supabase project (Edge Functions → Secrets).`);

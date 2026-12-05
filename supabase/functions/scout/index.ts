@@ -26,6 +26,8 @@
 // v23: Jumu'ah-only places count as covered for the daily prayers: browser and computer readers re-read them every 3 days.
 // v24: Jumu'ah check (one start time shared by several slots is not a khutbah); a re-read replaces the month's Jumu'ah slots.
 // v25: a screenshot is read as of the day it was taken (body.taken), so dated blocks in old fixtures keep their meaning.
+// v26: model tiers (rule model-tiers) — every read goes to SCOUT_MODEL (default Claude Haiku 5.5); a read it is unsure of
+//   goes again to SCOUT_MODEL_STRONG (default Claude Sonnet 5.5). Each read records its model, tokens and estimated cost.
 // v25: mode "candidates" — the GTA Google Maps sweep loads what it found into mosque_candidates (migration 009), which
 //   classifies them and adds accepted ones as mosques that the rollout switches on a few at a time.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -37,7 +39,20 @@ import { READ_RULES } from "./rules.ts";
 
 const OR_KEY = Deno.env.get("OPENROUTER_API_KEY");
 const AN_KEY = Deno.env.get("ANTHROPIC_API_KEY");
-const MODEL = Deno.env.get("SCOUT_MODEL") ?? (OR_KEY ? "anthropic/claude-sonnet-4.5" : "claude-sonnet-4-5");
+// Rule model-tiers: the fast, low-cost model reads first; only a read it is unsure of goes to the stronger model.
+const MODEL = Deno.env.get("SCOUT_MODEL") ?? (OR_KEY ? "anthropic/claude-sonnet-4.5" : "claude-haiku-5-5");
+const MODEL_STRONG = Deno.env.get("SCOUT_MODEL_STRONG") ?? (OR_KEY ? "" : "claude-sonnet-5-5");
+// USD per million tokens (input, output), Claude API list prices; Haiku 5.5 costs more above 100,000 prompt tokens.
+const PRICE: Record<string, (inp: number) => [number, number]> = {
+  "claude-haiku-5-5": (inp) => inp > 100_000 ? [0.5, 2.5] : [0.1, 0.5],
+  "claude-sonnet-5-5": () => [2, 10], "claude-sonnet-5": () => [2, 10],
+  "claude-sonnet-4-6": () => [3, 15], "claude-sonnet-4-5": () => [3, 15], "claude-opus-5-5": () => [4, 20],
+};
+type Usage = { model: string; input: number; output: number; usd: number | null };
+function usageOf(model: string, inp: number, out: number): Usage {
+  const p = PRICE[model.replace(/^anthropic\//, "").replace(/\./g, "-")]?.(inp);
+  return { model, input: inp, output: out, usd: p ? +((inp * p[0] + out * p[1]) / 1e6).toFixed(5) : null };
+}
 const GH_JWKS = createRemoteJWKSet(new URL("https://token.actions.githubusercontent.com/.well-known/jwks"));
 
 const SYSTEM = `You are the Scout for Adrik, an app that tells Muslims which congregation (jama'ah) they can still reach.
@@ -93,7 +108,7 @@ function parseLooseJson(s: string) {
   return JSON.parse(s.slice(a, b + 1));
 }
 
-async function extractOpenRouter(text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
+async function extractOpenRouter(model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
   const content = [{ type: "text", text: userMsg(text, mosqueName, today, browser) },
     ...att.images.map((i) => ({ type: "image_url", image_url: { url: `data:${i.media_type};base64,${i.data}` } })),
     ...att.docs.map((d, n) => ({ type: "file", file: { filename: `timetable-${n + 1}.pdf`, file_data: `data:${d.media_type};base64,${d.data}` } }))];
@@ -101,7 +116,7 @@ async function extractOpenRouter(text: string, mosqueName: string, today: string
     method: "POST",
     headers: { "Authorization": `Bearer ${OR_KEY}`, "Content-Type": "application/json", "HTTP-Referer": "https://adrik.app", "X-Title": "Adrik Scout" },
     body: JSON.stringify({
-      model: MODEL, max_tokens: 8000, temperature: 0,
+      model, max_tokens: 8000, temperature: 0,
       messages: [{ role: "system", content: SYSTEM }, { role: "user", content }],
       tools: [{ type: "function", function: { name: "emit_timetable", description: "Return the extracted iqama schedule.", parameters: SCHEMA } }],
       tool_choice: "auto",
@@ -111,10 +126,12 @@ async function extractOpenRouter(text: string, mosqueName: string, today: string
   if (!r.ok) throw new Error(JSON.stringify(j));
   const msg = j.choices?.[0]?.message;
   const call = msg?.tool_calls?.[0];
-  return call ? JSON.parse(call.function.arguments) : parseLooseJson(msg?.content ?? "");
+  const out = call ? JSON.parse(call.function.arguments) : parseLooseJson(msg?.content ?? "");
+  out._usage = [usageOf(model, j.usage?.prompt_tokens ?? 0, j.usage?.completion_tokens ?? 0)];
+  return out;
 }
 
-async function extractAnthropic(text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
+async function extractAnthropic(model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
   const content = [{ type: "text", text: userMsg(text, mosqueName, today, browser) },
     ...att.images.map((i) => ({ type: "image", source: { type: "base64", media_type: i.media_type, data: i.data } })),
     ...att.docs.map((d) => ({ type: "document", source: { type: "base64", media_type: "application/pdf", data: d.data } }))];
@@ -122,7 +139,7 @@ async function extractAnthropic(text: string, mosqueName: string, today: string,
     method: "POST",
     headers: { "x-api-key": AN_KEY!, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify({
-      model: MODEL, max_tokens: 8000, system: SYSTEM,
+      model, max_tokens: 8000, system: SYSTEM,
       tools: [{ name: "emit_timetable", description: "Return the extracted iqama schedule.", input_schema: SCHEMA }],
       messages: [{ role: "user", content }],
     }),
@@ -130,12 +147,28 @@ async function extractAnthropic(text: string, mosqueName: string, today: string,
   const j = await r.json();
   if (!r.ok) throw new Error(JSON.stringify(j));
   const tool = j.content?.find((c: { type: string }) => c.type === "tool_use");
-  if (tool) return tool.input;
-  const txt = j.content?.filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n") ?? "";
-  return parseLooseJson(txt);
+  const out = tool ? tool.input : parseLooseJson(j.content?.filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n") ?? "");
+  const u = j.usage ?? {};
+  out._usage = [usageOf(model, (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), u.output_tokens ?? 0)];
+  return out;
 }
 
-const extract = OR_KEY ? extractOpenRouter : extractAnthropic;
+const extractWith = OR_KEY ? extractOpenRouter : extractAnthropic;
+// Rule model-tiers: read with MODEL; when that read is unsure (confidence under 0.8, or the adhan check cannot tell adhan
+// from iqama), read again with MODEL_STRONG and keep the stronger read. Both reads' tokens are counted.
+async function extract(m: Out, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
+  const first = await extractWith(MODEL, text, mosqueName, today, att, browser);
+  const unsure = (first.confidence ?? 0) < 0.8 || adhanVerdict(m, first).verdict === "unclear";
+  if (!unsure || !MODEL_STRONG || MODEL_STRONG === MODEL) return first;
+  const second = await extractWith(MODEL_STRONG, text, mosqueName, today, att, browser);
+  second._usage = [...first._usage, ...second._usage];
+  second.notes = `${second.notes ?? ""} [Read again with ${MODEL_STRONG}: ${MODEL} was unsure (confidence ${first.confidence ?? "?"}).]`.trim();
+  return second;
+}
+const usageNote = (out: Out) => { const u: Usage[] = out._usage ?? []; const usd = u.reduce((a, x) => a + (x.usd ?? 0), 0);
+  return u.length ? ` [Model: ${u.map((x) => `${x.model} ${x.input} in / ${x.output} out tokens`).join(" + ")}; ≈ $${usd.toFixed(4)}.]` : ""; };
+const usageSum = (out: Out) => { const u: Usage[] = out._usage ?? [];
+  return { models: u.map((x) => x.model), input_tokens: u.reduce((a, x) => a + x.input, 0), output_tokens: u.reduce((a, x) => a + x.output, 0), usd: +u.reduce((a, x) => a + (x.usd ?? 0), 0).toFixed(5) }; };
 // Name plus address, so Claude can tell this mosque's location from another branch (rule location-picker).
 const label = (m: Out) => (m.address ? `${m.name} (${m.address})` : m.name) as string;
 
@@ -265,7 +298,7 @@ async function store(db: SupabaseClient, m: Out, out: Out, hash: string, url: st
   const check = av.total ? ` [Adhan check: ${av.close}/${av.total} within 3 min of the calculated adhan, ${av.early} before it → ${isAdhan ? "held back as adhan" : "stored as iqama"}.]` : "";
   const { data: src } = await db.from("sources").insert({
     mosque_id: m.id, kind, url: out.source_url ?? url, raw_hash: hash,
-    confidence: out.confidence, model: MODEL, notes: notePrefix + (out.notes ?? "") + check, needs_review: needsReview,
+    confidence: out.confidence, model: (out._usage ?? []).at(-1)?.model ?? MODEL, notes: notePrefix + (out.notes ?? "") + check + usageNote(out), needs_review: needsReview,
   }).select("id").single();
   const sid = src!.id;
 
@@ -305,7 +338,7 @@ async function store(db: SupabaseClient, m: Out, out: Out, hash: string, url: st
   for (const k of ["womens_section", "parking", "accessible"]) if (out.facilities?.[k] != null) patch[k] = out.facilities[k];
   await db.from("mosques").update(patch).eq("id", m.id);
 
-  return { status: "ok", provider: OR_KEY ? "openrouter" : "anthropic", model: MODEL, source_id: sid, rows: rows.length, rules: rules.length, jumuah: jum.length,
+  return { status: "ok", provider: OR_KEY ? "openrouter" : "anthropic", model: (out._usage ?? []).at(-1)?.model ?? MODEL, usage: usageSum(out), source_id: sid, rows: rows.length, rules: rules.length, jumuah: jum.length,
     confidence: out.confidence, needs_review: needsReview, notes: out.notes, stored_as: isAdhan ? "held back (times match the adhan)" : "iqama",
     adhan_check: av, resolved_today: resolvedFor(out, today, isAdhan) };
 }
@@ -395,12 +428,12 @@ Deno.serve(async (req) => {
       // Rule shown-date: a screenshot shows the day it was taken, so it is read as of that day (a "Friday Prayers,
       // November 6" block in a 4 Nov screenshot is still ahead, even when the fixture is re-read weeks later).
       const asOf = shot && /^\d{4}-\d{2}-\d{2}$/.test(String(body.taken ?? "")) ? String(body.taken) : today;
-      const out = await extract(intro, label(m), asOf, { images, docs }, !shot && !pc);
+      const out = await extract(m, intro, label(m), asOf, { images, docs }, !shot && !pc);
       checkMaghrib(m, out);
       checkJumuah(out);
       if (body.dry) {   // test fixture: read with every rule, write nothing
         const { av, isAdhan } = classify(m, out);
-        return Response.json({ status: "dry", confidence: out.confidence, notes: out.notes, stored_as: isAdhan ? "held back (times match the adhan)" : "iqama",
+        return Response.json({ status: "dry", model: (out._usage ?? []).at(-1)?.model ?? MODEL, usage: usageSum(out), confidence: out.confidence, notes: out.notes, stored_as: isAdhan ? "held back (times match the adhan)" : "iqama",
           adhan_check: av, rows: (out.months ?? []).reduce((n: number, mo: Out) => n + (mo.rows?.length ?? 0), 0), rules: out.rules?.length ?? 0, jumuah: out.jumuah?.length ?? 0,
           resolved_today: resolvedFor(out, String(body.taken ?? today), isAdhan) });
       }
@@ -412,7 +445,7 @@ Deno.serve(async (req) => {
     const hash = await sha256(text + docs.map((d) => d.data.slice(0, 4000)).join("|"));
     const { data: last } = await db.from("sources").select("raw_hash").eq("mosque_id", m.id).eq("kind", "website").order("fetched_at", { ascending: false }).limit(1).maybeSingle();
     if (!body.force && last?.raw_hash === hash) return Response.json({ status: "unchanged" });
-    const out = await extract(text, label(m), today, { images: [], docs }, false);
+    const out = await extract(m, text, label(m), today, { images: [], docs }, false);
     checkMaghrib(m, out);
     checkJumuah(out);
     return Response.json(await store(db, m, out, hash, urls[0], "website"));
