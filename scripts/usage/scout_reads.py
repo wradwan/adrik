@@ -3,7 +3,7 @@
 
 Runs where `gh` is signed in (a cloud session). Writes a CSV with one row per day (Toronto date of the run):
 runs, reads that worked, reads refused by the Claude account (key or credit), other failures, bot checks, reads
-skipped by rule read-economy, and the tokens, models and estimated cost the Scout reports per read (Scout v26+).
+skipped by rule read-economy or focus-text, and the tokens, models and estimated cost the Scout reports per read (Scout v26+).
   python3 scout_reads.py --days 31 --out scout_reads_daily.csv
 """
 import argparse, csv, io, json, re, subprocess, sys, zipfile
@@ -62,7 +62,7 @@ def main():
                 day[d]["failed_account" if ACCOUNT.search(line) else "failed_other"] += 1
             elif "bot check" in line.lower():
                 day[d]["bot_checks"] += 1
-            elif "rule read-economy" in line:
+            elif "rule read-economy" in line or "rule focus-text" in line:
                 day[d]["skipped_economy"] += 1
             elif re.search(r": \d+ rows, \d+ rules", line):
                 day[d]["reads_ok"] += 1

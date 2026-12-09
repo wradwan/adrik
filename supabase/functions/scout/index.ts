@@ -28,6 +28,8 @@
 // v25: a screenshot is read as of the day it was taken (body.taken), so dated blocks in old fixtures keep their meaning.
 // v26: model tiers (rule model-tiers) — every read goes to SCOUT_MODEL (default Claude Haiku 5.5); a read it is unsure of
 //   goes again to SCOUT_MODEL_STRONG (default Claude Sonnet 5.5). Each read records its model, tokens and estimated cost.
+// v27: prompt caching of the rulebook and schema (rule prompt-cache); the Browser Scout sends only the text near prayer
+//   times (rule focus-text); the plain Scout's catch-up runs no longer force a re-read of an unchanged page.
 // v25: mode "candidates" — the GTA Google Maps sweep loads what it found into mosque_candidates (migration 009), which
 //   classifies them and adds accepted ones as mosques that the rollout switches on a few at a time.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -49,9 +51,11 @@ const PRICE: Record<string, (inp: number) => [number, number]> = {
   "claude-sonnet-4-6": () => [3, 15], "claude-sonnet-4-5": () => [3, 15], "claude-opus-5-5": () => [4, 20],
 };
 type Usage = { model: string; input: number; output: number; usd: number | null };
-function usageOf(model: string, inp: number, out: number): Usage {
-  const p = PRICE[model.replace(/^anthropic\//, "").replace(/\./g, "-")]?.(inp);
-  return { model, input: inp, output: out, usd: p ? +((inp * p[0] + out * p[1]) / 1e6).toFixed(5) : null };
+// Rule prompt-cache: cached prompt tokens cost 1.25× to write and 0.1× to read (Claude API prompt caching).
+function usageOf(model: string, inp: number, out: number, cacheWrite = 0, cacheRead = 0): Usage {
+  const total = inp + cacheWrite + cacheRead;
+  const p = PRICE[model.replace(/^anthropic\//, "").replace(/\./g, "-")]?.(total);
+  return { model, input: total, output: out, usd: p ? +(((inp + 1.25 * cacheWrite + 0.1 * cacheRead) * p[0] + out * p[1]) / 1e6).toFixed(5) : null };
 }
 const GH_JWKS = createRemoteJWKSet(new URL("https://token.actions.githubusercontent.com/.well-known/jwks"));
 
@@ -139,7 +143,9 @@ async function extractAnthropic(model: string, text: string, mosqueName: string,
     method: "POST",
     headers: { "x-api-key": AN_KEY!, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify({
-      model, max_tokens: 8000, system: SYSTEM,
+      // Rule prompt-cache: the rulebook and the schema are the same on every read, so they are cached (tools and system
+      // come first in the prompt; the breakpoint on the system block covers both).
+      model, max_tokens: 8000, system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
       tools: [{ name: "emit_timetable", description: "Return the extracted iqama schedule.", input_schema: SCHEMA }],
       messages: [{ role: "user", content }],
     }),
@@ -149,7 +155,7 @@ async function extractAnthropic(model: string, text: string, mosqueName: string,
   const tool = j.content?.find((c: { type: string }) => c.type === "tool_use");
   const out = tool ? tool.input : parseLooseJson(j.content?.filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n") ?? "");
   const u = j.usage ?? {};
-  out._usage = [usageOf(model, (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), u.output_tokens ?? 0)];
+  out._usage = [usageOf(model, u.input_tokens ?? 0, u.output_tokens ?? 0, u.cache_creation_input_tokens ?? 0, u.cache_read_input_tokens ?? 0)];
   return out;
 }
 

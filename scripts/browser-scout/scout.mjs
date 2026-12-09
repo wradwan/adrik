@@ -252,6 +252,22 @@ function imageSize(buf) {
 }
 const fits = (im) => { const d = imageSize(Buffer.from(im.data, "base64")); return !d || (d[0] <= 7900 && d[1] <= 7900); };
 
+// Rule focus-text: Claude is billed per token, and most of a page's text (menus, news, donation appeals, footers) has
+// nothing to do with prayer times. Only the lines near a prayer word, a clock time or a schedule word are sent, with a
+// few lines of context each side; section headers are always kept and skipped stretches become "…".
+const KEY_LINE = /\b(fa?jr|subh|dh?uh?r|zuhr|zohr|asr|magh?rib|isha|jumu?'?ah?|jumm?ah?|khutb|iqam|iqaam|adhan|athan|azan|jama'?a?h?|jamaat|salah|salat|namaz|prayers?|sunrise|shuruq|taraweeh|ramadan|eid|timetable|schedule)|\d{1,2}\s?[:.]\s?\d{2}|الصلاة|اوقات|الفجر|الظهر|العصر|المغرب|العشاء|الجمعة/i;
+const CLOCK = /\b\d{1,2}\s?[:.]\s?\d{2}\b/;
+function focusText(text, around = 6, max = 40_000) {
+  const lines = text.split("\n"), keep = new Uint8Array(lines.length);
+  lines.forEach((l, i) => {
+    if (/^(===|---) /.test(l) || /^\(\d+ screenshot/.test(l)) keep[i] = 1;
+    else if (KEY_LINE.test(l)) for (let k = Math.max(0, i - around); k <= Math.min(lines.length - 1, i + around); k++) keep[k] = 1;
+  });
+  const out = [];
+  lines.forEach((l, i) => { if (keep[i]) out.push(l); else if (out.at(-1) !== "…") out.push("…"); });
+  return out.join("\n").slice(0, max);
+}
+
 async function capture(browser, site, box = {}) {
   const ctx = await browser.newContext({ userAgent: UA, viewport: { width: 1280, height: 1000 }, deviceScaleFactor: 1.5, locale: "en-CA", timezoneId: "America/Toronto" });
   box.ctx = ctx;
@@ -281,7 +297,8 @@ async function capture(browser, site, box = {}) {
   } finally { await ctx.close(); }
   const images = out.images.filter(fits);
   if (images.length < out.images.length) out.text.push(`(${out.images.length - images.length} screenshot(s) larger than 8000 px left out)`);
-  return { text: out.text.join("\n\n").slice(0, 110_000), images, pages: out.pages };
+  const full = out.text.join("\n\n");
+  return { text: focusText(full), fullChars: full.length, images, pages: out.pages };
 }
 
 // Compare what Claude extracted with an answer key (times "HH:MM"; rules "sunset", "sunset+3", "adhan+5").
@@ -404,7 +421,7 @@ try {
         const slug = t.website.replace(/https?:\/\/(www\.)?/, "").replace(/[^a-z0-9]+/gi, "_").slice(0, 40);
         await writeFile(`out/${slug}.txt`, cap.text);
         for (const [i, im] of cap.images.entries()) await writeFile(`out/${slug}_${i}.jpg`, Buffer.from(im.data, "base64"));
-        console.log(`• ${t.website}: ${cap.text.length} chars, ${cap.images.length} image(s) [${cap.images.map((i) => i.why).join("; ")}] in ${Date.now() - t0} ms`);
+        console.log(`• ${t.website}: ${cap.text.length} chars sent (of ${cap.fullChars} on the page), ${cap.images.length} image(s) [${cap.images.map((i) => i.why).join("; ")}] in ${Date.now() - t0} ms`);
         return;
       }
       const hash = createHash("sha256").update(cap.text).update(cap.images.map((i) => i.data).join("|")).digest("hex");
@@ -412,7 +429,14 @@ try {
         if (h?.hash === hash && h.multiDay && Date.now() - Date.parse(h.hashAt) < 7 * DAY) {
           economySkips++; console.log(`• ${t.name ?? t.website}: unchanged since ${h.hashAt.slice(0, 10)}, when its times for the coming days were stored — not re-read (rule read-economy)`); return;
         }
+        // Rule focus-text: a page with no clock time in its text and no timetable image (only the fallback screenshot of
+        // the home page) almost never yields times, so it goes to Claude at most once a week.
+        const blind = !CLOCK.test(cap.text) && cap.images.every((i) => i.why === "top of home page");
+        if (blind && h?.blindAt && Date.now() - Date.parse(h.blindAt) < 7 * DAY) {
+          economySkips++; console.log(`• ${t.name ?? t.website}: no times on the page — not sent to Claude; next try after ${new Date(Date.parse(h.blindAt) + 7 * DAY).toISOString().slice(0, 10)} (rule focus-text)`); return;
+        }
         if (claudeCalls >= MAX_CLAUDE) { capReached = true; return; }
+        if (blind) (hist[t.id] ??= { outcomes: [] }).blindAt = new Date().toISOString();
         claudeCalls++;
       }
       const res = await call({ mode: "ingest", mosque_id: t.id, url: t.website, text: cap.text, images: cap.images.map(({ media_type, data }) => ({ media_type, data })) });
