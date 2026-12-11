@@ -9,7 +9,7 @@
 //                                              rendered page text + screenshots; Claude reads both (trusted)
 // Trusted callers: GitHub Actions of wradwan/adrik on main (OIDC token in x-github-oidc, audience
 // "adrik-scout"), or x-adrik-admin matching app_secrets.scout_admin_token.
-// Secrets: OPENROUTER_API_KEY or ANTHROPIC_API_KEY; SCOUT_MODEL optional.
+// Secrets: ANTHROPIC_API_KEY and/or OPENROUTER_API_KEY; SCOUT_MODEL, SCOUT_MODEL_STRONG, SCOUT_ESCALATE_BELOW optional.
 // Version: v14 (2026-11-03): browser ingest with screenshots (vision); adhan-vs-iqama decided by calculation;
 //   a new standing rule ends the previous one for that prayer.
 // v15: target list computed here (partial coverage + 3-day browser refresh), no database function needed.
@@ -30,6 +30,8 @@
 //   goes again to SCOUT_MODEL_STRONG (default Claude Sonnet 5.5). Each read records its model, tokens and estimated cost.
 // v27: prompt caching of the rulebook and schema (rule prompt-cache); the Browser Scout sends only the text near prayer
 //   times (rule focus-text); the plain Scout's catch-up runs no longer force a re-read of an unchanged page.
+// v28: each tier picks its provider by model id (rule model-providers: "vendor/model" via OpenRouter, "claude-…" direct);
+//   the second read starts below SCOUT_ESCALATE_BELOW (default 0.6, was 0.8) and its reason is returned.
 // v25: mode "candidates" — the GTA Google Maps sweep loads what it found into mosque_candidates (migration 009), which
 //   classifies them and adds accepted ones as mosques that the rollout switches on a few at a time.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -42,8 +44,14 @@ import { READ_RULES } from "./rules.ts";
 const OR_KEY = Deno.env.get("OPENROUTER_API_KEY");
 const AN_KEY = Deno.env.get("ANTHROPIC_API_KEY");
 // Rule model-tiers: the fast, low-cost model reads first; only a read it is unsure of goes to the stronger model.
-const MODEL = Deno.env.get("SCOUT_MODEL") ?? (OR_KEY ? "anthropic/claude-sonnet-4.5" : "claude-haiku-5-5");
-const MODEL_STRONG = Deno.env.get("SCOUT_MODEL_STRONG") ?? (OR_KEY ? "" : "claude-sonnet-5-5");
+// Rule model-providers: a model id with a slash ("google/gemini-…", "anthropic/claude-…") is read through OpenRouter
+// (OPENROUTER_API_KEY); a plain Claude id ("claude-haiku-5-5") goes straight to the Claude API (ANTHROPIC_API_KEY).
+// So each tier can use either provider, e.g. SCOUT_MODEL=claude-haiku-5-5 and SCOUT_MODEL_STRONG=google/gemini-4-hydrogen.
+const MODEL = Deno.env.get("SCOUT_MODEL") ?? (AN_KEY ? "claude-haiku-5-5" : "anthropic/claude-haiku-5.5");
+const MODEL_STRONG = Deno.env.get("SCOUT_MODEL_STRONG") ?? (AN_KEY ? "claude-sonnet-5-5" : "anthropic/claude-sonnet-5.5");
+// Rule model-tiers: a first read whose own confidence is below this goes to the stronger model.
+const ESCALATE_BELOW = Number(Deno.env.get("SCOUT_ESCALATE_BELOW") ?? 0.6);
+const viaOpenRouter = (model: string) => model.includes("/");
 // USD per million tokens (input, output), Claude API list prices; Haiku 5.5 costs more above 100,000 prompt tokens.
 const PRICE: Record<string, (inp: number) => [number, number]> = {
   "claude-haiku-5-5": (inp) => inp > 100_000 ? [0.5, 2.5] : [0.1, 0.5],
@@ -120,7 +128,7 @@ async function extractOpenRouter(model: string, text: string, mosqueName: string
     method: "POST",
     headers: { "Authorization": `Bearer ${OR_KEY}`, "Content-Type": "application/json", "HTTP-Referer": "https://adrik.app", "X-Title": "Adrik Scout" },
     body: JSON.stringify({
-      model, max_tokens: 8000, temperature: 0,
+      model, max_tokens: 8000, temperature: 0, usage: { include: true },   // OpenRouter returns the real cost
       messages: [{ role: "system", content: SYSTEM }, { role: "user", content }],
       tools: [{ type: "function", function: { name: "emit_timetable", description: "Return the extracted iqama schedule.", parameters: SCHEMA } }],
       tool_choice: "auto",
@@ -131,7 +139,9 @@ async function extractOpenRouter(model: string, text: string, mosqueName: string
   const msg = j.choices?.[0]?.message;
   const call = msg?.tool_calls?.[0];
   const out = call ? JSON.parse(call.function.arguments) : parseLooseJson(msg?.content ?? "");
-  out._usage = [usageOf(model, j.usage?.prompt_tokens ?? 0, j.usage?.completion_tokens ?? 0)];
+  const u = usageOf(model, j.usage?.prompt_tokens ?? 0, j.usage?.completion_tokens ?? 0);
+  if (typeof j.usage?.cost === "number") u.usd = +j.usage.cost.toFixed(5);
+  out._usage = [u];
   return out;
 }
 
@@ -159,22 +169,30 @@ async function extractAnthropic(model: string, text: string, mosqueName: string,
   return out;
 }
 
-const extractWith = OR_KEY ? extractOpenRouter : extractAnthropic;
-// Rule model-tiers: read with MODEL; when that read is unsure (confidence under 0.8, or the adhan check cannot tell adhan
-// from iqama), read again with MODEL_STRONG and keep the stronger read. Both reads' tokens are counted.
+function extractWith(model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
+  if (viaOpenRouter(model)) { if (!OR_KEY) throw new Error(`${model} needs OPENROUTER_API_KEY`); return extractOpenRouter(model, text, mosqueName, today, att, browser); }
+  if (!AN_KEY) throw new Error(`${model} needs ANTHROPIC_API_KEY`);
+  return extractAnthropic(model, text, mosqueName, today, att, browser);
+}
+// Rule model-tiers: read with MODEL; when that read is unsure (its confidence under ESCALATE_BELOW, or the adhan check
+// cannot tell adhan from iqama), read again with MODEL_STRONG and keep the stronger read. Both reads' tokens are counted,
+// and the reason for the second read is returned so each run shows why reads were sent on.
 async function extract(m: Out, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
   const first = await extractWith(MODEL, text, mosqueName, today, att, browser);
-  const unsure = (first.confidence ?? 0) < 0.8 || adhanVerdict(m, first).verdict === "unclear";
-  if (!unsure || !MODEL_STRONG || MODEL_STRONG === MODEL) return first;
+  const low = (first.confidence ?? 0) < ESCALATE_BELOW, unclear = adhanVerdict(m, first).verdict === "unclear";
+  first._first = { confidence: first.confidence ?? null };
+  if (!(low || unclear) || !MODEL_STRONG || MODEL_STRONG === MODEL) return first;
+  const why = [low ? `confidence ${first.confidence ?? "?"} < ${ESCALATE_BELOW}` : "", unclear ? "adhan check unclear" : ""].filter(Boolean).join(" and ");
   const second = await extractWith(MODEL_STRONG, text, mosqueName, today, att, browser);
   second._usage = [...first._usage, ...second._usage];
-  second.notes = `${second.notes ?? ""} [Read again with ${MODEL_STRONG}: ${MODEL} was unsure (confidence ${first.confidence ?? "?"}).]`.trim();
+  second._first = { confidence: first.confidence ?? null, escalated: why };
+  second.notes = `${second.notes ?? ""} [Read again with ${MODEL_STRONG}: ${MODEL} was unsure (${why}).]`.trim();
   return second;
 }
 const usageNote = (out: Out) => { const u: Usage[] = out._usage ?? []; const usd = u.reduce((a, x) => a + (x.usd ?? 0), 0);
   return u.length ? ` [Model: ${u.map((x) => `${x.model} ${x.input} in / ${x.output} out tokens`).join(" + ")}; ≈ $${usd.toFixed(4)}.]` : ""; };
 const usageSum = (out: Out) => { const u: Usage[] = out._usage ?? [];
-  return { models: u.map((x) => x.model), input_tokens: u.reduce((a, x) => a + x.input, 0), output_tokens: u.reduce((a, x) => a + x.output, 0), usd: +u.reduce((a, x) => a + (x.usd ?? 0), 0).toFixed(5) }; };
+  return { models: u.map((x) => x.model), first_confidence: out._first?.confidence ?? null, escalated: out._first?.escalated ?? null, input_tokens: u.reduce((a, x) => a + x.input, 0), output_tokens: u.reduce((a, x) => a + x.output, 0), usd: +u.reduce((a, x) => a + (x.usd ?? 0), 0).toFixed(5) }; };
 // Name plus address, so Claude can tell this mosque's location from another branch (rule location-picker).
 const label = (m: Out) => (m.address ? `${m.name} (${m.address})` : m.name) as string;
 
@@ -344,7 +362,7 @@ async function store(db: SupabaseClient, m: Out, out: Out, hash: string, url: st
   for (const k of ["womens_section", "parking", "accessible"]) if (out.facilities?.[k] != null) patch[k] = out.facilities[k];
   await db.from("mosques").update(patch).eq("id", m.id);
 
-  return { status: "ok", provider: OR_KEY ? "openrouter" : "anthropic", model: (out._usage ?? []).at(-1)?.model ?? MODEL, usage: usageSum(out), source_id: sid, rows: rows.length, rules: rules.length, jumuah: jum.length,
+  return { status: "ok", provider: (out._usage ?? []).map((x: Usage) => viaOpenRouter(x.model) ? "openrouter" : "anthropic").join("+"), model: (out._usage ?? []).at(-1)?.model ?? MODEL, usage: usageSum(out), source_id: sid, rows: rows.length, rules: rules.length, jumuah: jum.length,
     confidence: out.confidence, needs_review: needsReview, notes: out.notes, stored_as: isAdhan ? "held back (times match the adhan)" : "iqama",
     adhan_check: av, resolved_today: resolvedFor(out, today, isAdhan) };
 }

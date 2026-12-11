@@ -449,7 +449,7 @@ try {
       }
       if (res.usage) { spend.reads++; spend.input += res.usage.input_tokens; spend.output += res.usage.output_tokens; spend.usd += res.usage.usd ?? 0; if ((res.usage.models ?? []).length > 1) spend.escalated++; }
       const line = `• ${t.name ?? t.id}: ${res.rows} rows, ${res.rules} rules, ${res.jumuah} jumu'ah, confidence ${res.confidence}, ${cap.images.length} image(s), ${Math.round((Date.now() - t0) / 1000)}s` +
-        (res.usage ? ` [${(res.usage.models ?? []).join(" → ")}, ${res.usage.input_tokens}+${res.usage.output_tokens} tokens, ≈$${(res.usage.usd ?? 0).toFixed(4)}]` : "") +
+        (res.usage ? ` [${(res.usage.models ?? []).join(" → ")}, ${res.usage.input_tokens}+${res.usage.output_tokens} tokens, ≈$${(res.usage.usd ?? 0).toFixed(4)}${res.usage.escalated ? `; sent on: ${res.usage.escalated}` : res.usage.first_confidence != null ? `; first read ${res.usage.first_confidence}` : ""}]` : "") +
         (res.stored_as && res.stored_as !== "iqama" ? ` — ${res.stored_as}` : "");
       if (flag("--check")) {
         const d = res.resolved_today?.date, key = keyFor(d);
