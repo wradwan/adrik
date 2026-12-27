@@ -1,0 +1,19 @@
+[
+  {"mosque_id":"55319c46-94a0-4eda-9820-3749b586ed6f","name":"966 ICNA Masjid","type":"dpt","id":"https://icna.website/966icnamasjid"},
+  {"mosque_id":"f93027e7-e233-41ab-a0e3-9974ed7bfd5d","name":"Al Falah Islamic Centre","type":"dpt","id":"https://icna.website/alfalahcentre"},
+  {"mosque_id":"029f131a-90b9-4b59-9359-761a551dca5b","name":"Al-Nadwa Educational Islamic Centre","type":"dpt","id":"https://alnadwacentre.com"},
+  {"mosque_id":"911b3ffa-7815-44df-8ef7-17429b188366","name":"ICCO MAC Masjid","type":"dpt","id":"https://centres.macnet.ca/icco"},
+  {"mosque_id":"993de300-0a7e-4877-a393-99486c3666b8","name":"Islamic Centre of Bowmanville","type":"dpt","id":"https://icbmasjid.com"},
+  {"mosque_id":"37cf934f-e887-4b0e-8caa-e917002b89c0","name":"Masjid Al-Farooq","type":"dpt","id":"https://www.masjidfarooq.com"},
+  {"mosque_id":"4fa52689-846d-40ac-86f4-8249bd08d598","name":"Masjid Taqwa","type":"dpt","id":"https://taqwamasjid.ca"},
+  {"mosque_id":"5fa53bf1-b761-4117-806c-c8eb7b3aa32f","name":"Baitul Aman Masjid","type":"masjidal","id":"rdRyqDAG"},
+  {"mosque_id":"34af463d-6825-4f7e-aee1-1f9276849a52","name":"Bayview Muslim Community (Masjid/Mosque)","type":"masjidal","id":"0AWbYRLj"},
+  {"mosque_id":"597c6223-dd5d-4113-8704-806f566f599d","name":"Iqra Masjid - Durham Islamic Centre","type":"masjidal","id":"5AvP54KX"},
+  {"mosque_id":"973b908c-b26a-44fd-b343-8c274e69e6a2","name":"Jaame Masjid Scarborough (Central Mosque)","type":"masjidal","id":"0AWOqRAj"},
+  {"mosque_id":"f65d8656-f2a3-42ac-869d-a20e161fa5e4","name":"Newcastle Muslim Community (Masjid AL IKRAM)","type":"masjidal","id":"wAa7Q0K1"},
+  {"mosque_id":"4bae9f9d-edd2-4995-9d51-9b78667b4e62","name":"Nouh Islamic Centre Of Canada","type":"masjidal","id":"JdGv87AP"},
+  {"mosque_id":"c0d93626-c085-4300-bd76-b9482ecff179","name":"Dar Al-Tawheed Islamic Centre","type":"themasjidapp","id":"13"},
+  {"mosque_id":"48573d48-27e9-4491-8b17-a06949a54788","name":"Imdadul Islamic Centre","type":"themasjidapp","id":"8188"},
+  {"mosque_id":"cc94a739-b4a4-45ec-8b5c-12e9bb896bf4","name":"Meadowvale Islamic Centre","type":"themasjidapp","id":"26"},
+  {"mosque_id":"8ddeffe6-0b9b-4b4f-9ad9-d95207e15a86","name":"Muslim Neighbour Nexus (MNN)","type":"themasjidapp","id":"10"}
+]

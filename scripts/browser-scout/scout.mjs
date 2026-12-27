@@ -24,6 +24,8 @@
 import { chromium } from "playwright";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+// The page parser (rule certified-pages) needs scripts/direct-reader installed; without it every page simply goes to Claude as before.
+const { readPage: readDirect, prayerFingerprint } = await import("../direct-reader/lib.mjs").catch(() => { console.log("Direct page parser not installed (npm install in scripts/direct-reader): every page goes to Claude"); return { readPage: () => ({}), prayerFingerprint: () => "" }; });
 
 const API = process.env.ADRIK_SCOUT_URL ?? "https://fbowvnwytutltsdnjcxb.supabase.co/functions/v1/scout";
 // Public anon key (same one the web app ships); the function also requires a trusted caller.
@@ -167,6 +169,24 @@ async function grab(page, out, label) {
   }
 }
 
+// Rule certified-pages: the page parser (no AI) reads the text a visitor sees; every part of the page must agree.
+function directRead(m, text, date) {
+  const seen = new Map();
+  for (const part of text.split(/\n(?==== |--- )/)) {
+    if (/^=== schedule data in the page code/.test(part.trim())) continue;   // what the page displays wins
+    const r = readDirect(m, part, date).row;
+    if (r) seen.set([r.fajr, r.dhuhr, r.asr, r.isha].join(), r);
+  }
+  return seen.size === 1 ? [...seen.values()][0] : null;
+}
+const sameDaily = (row, got) => ["fajr", "dhuhr", "asr", "isha"].every((p) => String(got?.[p] ?? "").padStart(5, "0") === row[p]);
+// Trusted without AI only after agreeing with Claude's own read on a weekday and on a weekend day (weekend Isha often
+// differs), and only for 7 days at a time: then Claude checks the page again.
+function certified(h, now = Date.now()) {
+  const c = h?.cert ?? [], day = (x) => new Date(x.at + "T12:00:00Z").getUTCDay(), we = (x) => day(x) === 0 || day(x) === 6;
+  return c.some(we) && c.some((x) => !we(x)) && now - Date.parse(c.at(-1).at + "T12:00:00Z") < 7 * 864e5;
+}
+
 class BotCheck extends Error {}
 const SCHEDULED = !!process.env.ACTIONS_ID_TOKEN_REQUEST_URL;   // running as the scheduled GitHub reader
 // A challenge page (Cloudflare, SiteGround, captcha) or a short refusal (HTTP 401/403/406/429): the site
@@ -298,7 +318,7 @@ async function capture(browser, site, box = {}) {
   const images = out.images.filter(fits);
   if (images.length < out.images.length) out.text.push(`(${out.images.length - images.length} screenshot(s) larger than 8000 px left out)`);
   const full = out.text.join("\n\n");
-  return { text: focusText(full), fullChars: full.length, images, pages: out.pages };
+  return { text: focusText(full), fullChars: full.length, full: full.slice(0, 250_000), images, pages: out.pages };
 }
 
 // Compare what Claude extracted with an answer key (times "HH:MM"; rules "sunset", "sunset+3", "adhan+5").
@@ -380,7 +400,7 @@ try {
   const STATE = process.env.SCOUT_STATE ?? ".scout-state/read-history.json";
   const hist = ECONOMY ? JSON.parse(await readFile(STATE, "utf8").catch(() => "{}")) : {};
   const MAX_CLAUDE = Number(process.env.SCOUT_MAX_CLAUDE ?? 60), DAY = 864e5;
-  let claudeCalls = 0, economySkips = 0, capReached = false;
+  let claudeCalls = 0, economySkips = 0, directReads = 0, capReached = false;
   const spend = { reads: 0, escalated: 0, input: 0, output: 0, usd: 0 };   // rule model-tiers: what this run cost
   const verdict = (line, key, diffs, stale) => {
     if (stale) { record(key, "stale"); console.log(`${line}\n    ⚠ ${stale}`); return; }
@@ -424,7 +444,19 @@ try {
         console.log(`• ${t.website}: ${cap.text.length} chars sent (of ${cap.fullChars} on the page), ${cap.images.length} image(s) [${cap.images.map((i) => i.why).join("; ")}] in ${Date.now() - t0} ms`);
         return;
       }
-      const hash = createHash("sha256").update(cap.text).update(cap.images.map((i) => i.data).join("|")).digest("hex");
+      // Rule read-economy: when the page has a readable prayer block, only that block (and timetable images) counts as a change;
+      // clocks, countdowns and news no longer make an unchanged page look new.
+      const block = prayerFingerprint(cap.full), posted = cap.images.filter((i) => /^timetable image/.test(i.why ?? ""));
+      const hash = createHash("sha256").update(block || cap.text).update((block ? posted : cap.images).map((i) => i.data).join("|")).digest("hex");
+      const row = ECONOMY && !t.jumuah_only ? directRead(t, cap.full, today) : null;
+      if (row && certified(h)) {
+        const last = h.direct, jump = last && ["fajr", "dhuhr", "asr", "isha"].some((p) => Math.abs(Date.parse(`2000-01-01T${row[p]}Z`) - Date.parse(`2000-01-01T${last[p]}Z`)) > 45 * 60_000);
+        if (!jump) {   // a jump of more than 45 minutes (clock change, Ramadan) goes to Claude first
+          await call({ mode: "direct", feed: "page", mosque_id: t.id, url: t.website, rows: [row] });
+          h.direct = row; directReads++;
+          console.log(`• ${t.name}: ${[row.fajr, row.dhuhr, row.asr, row.maghrib ?? "sunset", row.isha].join(" ")} — read directly, no AI (rule certified-pages)`); return;
+        }
+      }
       if (ECONOMY) {
         if (h?.hash === hash && h.multiDay && Date.now() - Date.parse(h.hashAt) < 7 * DAY) {
           economySkips++; console.log(`• ${t.name ?? t.website}: unchanged since ${h.hashAt.slice(0, 10)}, when its times for the coming days were stored — not re-read (rule read-economy)`); return;
@@ -445,6 +477,10 @@ try {
         const e = (hist[t.id] ??= { outcomes: [] });
         e.outcomes = [...e.outcomes, { at: new Date().toISOString(), kind }].slice(-5);
         e.hash = hash; e.hashAt = new Date().toISOString();
+        if (row && res.stored_as === "iqama") {
+          if (sameDaily(row, res.resolved_today)) { e.cert = [...(e.cert ?? []).filter((x) => x.at !== today), { at: today }].slice(-6); e.direct = row; }
+          else { e.cert = []; console.log(`  ↳ ${t.name}: page parser ${[row.fajr, row.dhuhr, row.asr, row.isha].join(" ")} vs Claude ${["fajr", "dhuhr", "asr", "isha"].map((p) => res.resolved_today?.[p]).join(" ")} — not trusted, worth a look`); }
+        }
         e.multiDay = res.stored_as === "iqama" && (res.rules > 0 || res.rows >= 10);
       }
       if (res.usage) { spend.reads++; spend.input += res.usage.input_tokens; spend.output += res.usage.output_tokens; spend.usd += res.usage.usd ?? 0; if ((res.usage.models ?? []).length > 1) spend.escalated++; }
@@ -472,7 +508,7 @@ try {
   }));
   if (skipped) console.log(`Browser Scout: time budget reached — ${skipped} left for the next run`);
   if (ECONOMY) {
-    console.log(`Browser Scout: ${claudeCalls} read(s) sent to Claude, ${economySkips} skipped by rule read-economy${capReached ? `, Claude cap of ${MAX_CLAUDE} reached — the rest wait for the next run` : ""}`);
+    console.log(`Browser Scout: ${directReads} read directly without AI, ${claudeCalls} read(s) sent to Claude, ${economySkips} skipped by rule read-economy${capReached ? `, Claude cap of ${MAX_CLAUDE} reached — the rest wait for the next run` : ""}`);
     await mkdir(STATE.replace(/\/[^/]+$/, ""), { recursive: true }); await writeFile(STATE, JSON.stringify(hist));
   }
   if (spend.reads) console.log(`Browser Scout: Claude cost this run ≈ $${spend.usd.toFixed(3)} for ${spend.reads} read(s) (${spend.input} input + ${spend.output} output tokens; ${spend.escalated} sent on to the stronger model)`);

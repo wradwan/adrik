@@ -1,0 +1,1 @@
+{ "name": "adrik-direct-reader", "private": true, "type": "module", "scripts": { "test": "node --test test.mjs", "discover": "node run.mjs discover", "dry": "node run.mjs --dry" }, "dependencies": { "adhan": "4.4.3" } }

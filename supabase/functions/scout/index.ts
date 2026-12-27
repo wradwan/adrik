@@ -34,6 +34,9 @@
 //   the second read starts below SCOUT_ESCALATE_BELOW (default 0.6, was 0.8) and its reason is returned.
 // v25: mode "candidates" — the GTA Google Maps sweep loads what it found into mosque_candidates (migration 009), which
 //   classifies them and adds accepted ones as mosques that the rollout switches on a few at a time.
+// v29: Direct Reader — mode "direct" stores times read exactly from a mosque's own feed or a proven page, with no AI model
+//   (scripts/direct-reader). Mosques fed this way are skipped here, and read by Claude once a week for Jumu'ah and as an audit.
+//   A page with no prayer times on it no longer goes to Claude, and an empty read is not repeated by the stronger model.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose@5.9.6";
@@ -169,6 +172,27 @@ async function extractAnthropic(model: string, text: string, mosqueName: string,
   return out;
 }
 
+// Rule no-empty-reads: does this text hold a schedule at all? At least three prayer names (or Jumu'ah) and a clock time.
+function hasTimes(text: string): boolean {
+  if (!/\d{1,2}\s*[:.]\s*\d{2}/.test(text)) return false;
+  const names = [/fa?jj?a?r|subh|\u0641\u062c\u0631/i, /(?:dh?|zh?|th)[ou]h?[ua]?h?[ua]?r|\u0638\u0647\u0631/i, /\b'?as[ae]?r\b|\u0639\u0635\u0631/i, /m[au]gh?[ie]?r[ie]b|\u0645\u063a\u0631\u0628/i, /\b[ie]shaa?|\u0639\u0634\u0627/i];
+  return names.filter((r) => r.test(text)).length >= 3 || /ju+mm?u?'?a|friday prayer|khutba|\u062c\u0645\u0639\u0629/i.test(text);
+}
+// Rule direct-feeds: a mosque whose own feed was read in the last 36 hours keeps the feed's times.
+async function fedDirect(db: SupabaseClient, id: string): Promise<boolean> {
+  const { count } = await db.from("sources").select("id", { count: "exact", head: true }).eq("mosque_id", id).eq("kind", "platform_api")
+    .gte("fetched_at", new Date(Date.now() - 36 * 36e5).toISOString());
+  return (count ?? 0) > 0;
+}
+// The weekly Claude read of such a mosque updates only Jumu'ah; its daily times are compared with the feed and the result is noted.
+async function auditFeed(db: SupabaseClient, m: Out, out: Out, today: string) {
+  const { data } = await db.from("iqama_rows").select("prayer,iqama_time").eq("mosque_id", m.id).eq("date", today).eq("seq", 1);
+  const got = resolvedFor(out, today) as Record<string, unknown>;
+  const diff = (data ?? []).filter((r) => r.prayer !== "maghrib" && /^\d/.test(String(got[r.prayer] ?? "")) && String(got[r.prayer]).padStart(5, "0") !== r.iqama_time.slice(0, 5))
+    .map((r) => `${r.prayer} feed ${r.iqama_time.slice(0, 5)}, page read ${got[r.prayer]}`);
+  out.months = []; out.rules = []; out.second_jamaah = [];
+  out.notes = `[Audit of the direct feed: ${diff.length ? "DIFFERENT — " + diff.join("; ") : "same"}. Daily times stay the feed's.] ${out.notes ?? ""}`.trim();
+}
 function extractWith(model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
   if (viaOpenRouter(model)) { if (!OR_KEY) throw new Error(`${model} needs OPENROUTER_API_KEY`); return extractOpenRouter(model, text, mosqueName, today, att, browser); }
   if (!AN_KEY) throw new Error(`${model} needs ANTHROPIC_API_KEY`);
@@ -181,6 +205,9 @@ async function extract(m: Out, text: string, mosqueName: string, today: string, 
   const first = await extractWith(MODEL, text, mosqueName, today, att, browser);
   const low = (first.confidence ?? 0) < ESCALATE_BELOW, unclear = adhanVerdict(m, first).verdict === "unclear";
   first._first = { confidence: first.confidence ?? null };
+  // Rule no-empty-reads: nothing found on a page that shows no prayer times is a correct answer, not an unsure one.
+  const empty = !(first.months ?? []).some((x: Out) => x.rows?.length) && !(first.rules ?? []).length && !(first.jumuah ?? []).length;
+  if (empty && !hasTimes(text) && !att.docs.length && att.images.length <= 1) return first;
   if (!(low || unclear) || !MODEL_STRONG || MODEL_STRONG === MODEL) return first;
   const why = [low ? `confidence ${first.confidence ?? "?"} < ${ESCALATE_BELOW}` : "", unclear ? "adhan check unclear" : ""].filter(Boolean).join(" and ");
   const second = await extractWith(MODEL_STRONG, text, mosqueName, today, att, browser);
@@ -374,12 +401,14 @@ async function store(db: SupabaseClient, m: Out, out: Out, hash: string, url: st
 // refused too (SITE CLOSED) in the last 7 days. Reads made in a person's browser do not count as automated reads.
 async function browserTargets(db: SupabaseClient) {
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto" }).format(new Date());
-  const [{ data: ms }, { data: rows }, { data: rules }, { data: srcs }] = await Promise.all([
-    db.from("mosques").select("id,name,website,community,jumuah_only").eq("active", true).not("website", "is", null),
+  const [{ data: ms }, { data: rows }, { data: rules }, { data: srcs }, { data: feeds }] = await Promise.all([
+    db.from("mosques").select("id,name,website,community,jumuah_only,geom,tz").eq("active", true).not("website", "is", null),
     db.from("iqama_rows").select("mosque_id,prayer").eq("date", today).eq("quarantined", false).limit(5000),
     db.from("iqama_rules").select("mosque_id,prayer").lte("valid_from", today).or(`valid_to.is.null,valid_to.gte.${today}`).limit(5000),
     db.from("sources").select("mosque_id,fetched_at,notes").eq("kind", "browser").order("fetched_at", { ascending: false }).limit(5000),
+    db.from("sources").select("mosque_id").eq("kind", "platform_api").gte("fetched_at", new Date(Date.now() - 36 * 36e5).toISOString()),
   ]);
+  const fed = new Set((feeds ?? []).map((x) => x.mosque_id));   // rule direct-feeds: read from their own feed today
   const cov = new Map<string, Set<string>>();
   for (const x of [...(rows ?? []), ...(rules ?? [])]) { const s = cov.get(x.mosque_id) ?? new Set(); s.add(x.prayer); cov.set(x.mosque_id, s); }
   const lastBrowser = new Map<string, { at: string; bot: boolean }>(), lastPc = new Map<string, { at: string; closed: boolean }>();
@@ -392,7 +421,8 @@ async function browserTargets(db: SupabaseClient) {
   // Rule jumuah-only-places: a Jumu'ah-only place never misses a daily prayer, so only the 3-day refresh applies.
   const all = (ms ?? []).map((m) => ({ ...m, covered: m.jumuah_only ? 5 : cov.get(m.id)?.size ?? 0, last_browser: lastBrowser.get(m.id)?.at ?? null, bot: !!lastBrowser.get(m.id)?.bot }));
   const blocked = all.filter((m) => m.bot && m.last_browser && Date.parse(m.last_browser) > botWait && m.covered < 5);
-  const targets = all.filter((m) => !blocked.includes(m))
+  const week = Date.now() - 7 * 864e5;
+  const targets = all.filter((m) => !blocked.includes(m) && !(fed.has(m.id) && (!m.last_browser || Date.parse(m.last_browser) > week)))
     .filter((m) => m.covered < 5 || (m.last_browser && Date.parse(m.last_browser) < stale))
     .map((m) => ({ ...m, reason: m.covered < 5 ? `missing ${5 - m.covered} prayer(s) today` : "browser refresh (every 3 days)" }))
     .sort((a, b) => Number(a.community !== "sunni") - Number(b.community !== "sunni") || a.name.localeCompare(b.name));
@@ -425,6 +455,22 @@ Deno.serve(async (req) => {
     const { data: m, error } = await db.from("mosques").select("*").eq("id", body.mosque_id).single();
     if (error || !m) return Response.json({ error: "mosque not found" }, { status: 404 });
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: m.tz }).format(new Date());
+
+    // Rule direct-feeds / certified-pages: times read without a model. Checked again here before anything is stored.
+    if (body.mode === "direct") {
+      if (!await trusted(req, db)) return Response.json({ error: "not allowed" }, { status: 403 });
+      const ok = (t: unknown) => t == null || /^([01]\d|2[0-3]):[0-5]\d$/.test(String(t));
+      const rows: Out[] = (Array.isArray(body.rows) ? body.rows : []).slice(0, 400);
+      if (!rows.length || !rows.every((r) => /^\d{4}-\d{2}-\d{2}$/.test(r?.date) && ["fajr", "dhuhr", "asr", "maghrib", "isha"].every((p) => ok(r[p])))) return Response.json({ error: "rows must be dated HH:MM times" }, { status: 400 });
+      const page = body.feed === "page";
+      const out: Out = { has_iqama: true, times_are: "iqama", months: [{ month: "direct", rows }], rules: [], jumuah: [], confidence: 1,
+        notes: page ? "DIRECT PAGE: read by the proven page parser, no AI model." : `DIRECT FEED: ${String(body.feed).slice(0, 30)}, read exactly as published, no AI model.`,
+        _usage: [{ model: "direct-reader", input: 0, output: 0, usd: 0 }] };
+      checkMaghrib(m, out);
+      const { av, isAdhan } = classify(m, out);
+      if (isAdhan) return Response.json({ error: `refused: these look like prayer-start times (${av.close}/${av.total} match the adhan, ${av.early} before it)` }, { status: 422 });
+      return Response.json(await store(db, m, out, await sha256(JSON.stringify(rows)), body.url ?? m.website, page ? "browser" : "platform_api"));
+    }
 
     if (body.mode === "blocked") {   // rule bot-check: record it, never force past it
       if (!await trusted(req, db)) return Response.json({ error: "not allowed" }, { status: 403 });
@@ -461,17 +507,38 @@ Deno.serve(async (req) => {
           adhan_check: av, rows: (out.months ?? []).reduce((n: number, mo: Out) => n + (mo.rows?.length ?? 0), 0), rules: out.rules?.length ?? 0, jumuah: out.jumuah?.length ?? 0,
           resolved_today: resolvedFor(out, String(body.taken ?? today), isAdhan) });
       }
+      if (await fedDirect(db, m.id)) await auditFeed(db, m, out, today);
       return Response.json({ ...(await store(db, m, out, hash, body.url ?? m.website, shot ? "image" : "browser", pc ? "PC CHROME: " : "")), images: images.length, docs: docs.length });
     }
 
     if (!m.website) return Response.json({ error: "mosque has no website" }, { status: 400 });
+    const fed = !body.force && await fedDirect(db, m.id);
+    if (fed) {   // rule direct-feeds: Claude reads it once a week only
+      const { data: lastRead } = await db.from("sources").select("fetched_at").eq("mosque_id", m.id).in("kind", ["website", "browser"]).order("fetched_at", { ascending: false }).limit(1).maybeSingle();
+      if (lastRead && Date.parse(lastRead.fetched_at) > Date.now() - 7 * 864e5) return Response.json({ status: "read from the mosque's own feed" });
+    }
+    if (!body.force) {   // rule certified-pages: the Browser Scout read this page today or yesterday without a model, and re-checks it weekly
+      const { count: paged } = await db.from("sources").select("id", { count: "exact", head: true }).eq("mosque_id", m.id).eq("kind", "browser")
+        .like("notes", "DIRECT PAGE%").gte("fetched_at", new Date(Date.now() - 36 * 36e5).toISOString());
+      if ((paged ?? 0) > 0) return Response.json({ status: "read directly by the Browser Scout" });
+    }
     const { text, urls, docs } = await collect(m.website);
+    if (!body.force && !docs.length && !hasTimes(text)) return Response.json({ status: "no prayer times in the plain page; the Browser Scout reads it" });
     const hash = await sha256(text + docs.map((d) => d.data.slice(0, 4000)).join("|"));
     const { data: last } = await db.from("sources").select("raw_hash").eq("mosque_id", m.id).eq("kind", "website").order("fetched_at", { ascending: false }).limit(1).maybeSingle();
-    if (!body.force && last?.raw_hash === hash) return Response.json({ status: "unchanged" });
+    // Rule unchanged-but-today: an unchanged page is skipped only when the mosque already has times for today (dated
+    // rows, or a standing rule that covers today). Sites that show only "today's" times (Masjid Al-Farooq) often keep
+    // the same text day after day, and skipping them left today with no times at all.
+    if (!body.force && last?.raw_hash === hash) {
+      const { count: rowsToday } = await db.from("iqama_rows").select("mosque_id", { count: "exact", head: true }).eq("mosque_id", m.id).eq("date", today);
+      const { count: rulesToday } = await db.from("iqama_rules").select("mosque_id", { count: "exact", head: true }).eq("mosque_id", m.id)
+        .lte("valid_from", today).or(`valid_to.is.null,valid_to.gte.${today}`);
+      if ((rowsToday ?? 0) > 0 || (rulesToday ?? 0) > 0) return Response.json({ status: "unchanged" });
+    }
     const out = await extract(m, text, label(m), today, { images: [], docs }, false);
     checkMaghrib(m, out);
     checkJumuah(out);
+    if (fed) await auditFeed(db, m, out, today);
     return Response.json(await store(db, m, out, hash, urls[0], "website"));
   } catch (e) {
     return Response.json({ error: String(e) }, { status: 500 });

@@ -1,0 +1,34 @@
+# Direct Reader: iqama times from the mosques' own prayer-time feeds. No browser, no AI model, about 5 seconds a run.
+name: Direct Reader
+on:
+  schedule:
+    - cron: "43 6 * * *"    # 1:43 am Toronto (EST): before the nightly Scout, which then skips these mosques
+    - cron: "9 11 * * *"    # 6:09 am
+    - cron: "38 15 * * *"   # 10:38 am
+    - cron: "52 9 * * 6"    # Saturday: look for new feeds, then read
+  push:
+    branches: [main]
+    paths: ["scripts/direct-reader/**"]
+  workflow_dispatch:
+permissions:
+  contents: write           # the weekly search saves feeds.json
+  id-token: write
+concurrency: { group: direct-reader, cancel-in-progress: false }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults: { run: { working-directory: scripts/direct-reader } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - name: Look for new feeds
+        if: github.event_name == 'schedule' && github.event.schedule == '52 9 * * 6'
+        run: |
+          before=$(grep -c mosque_id feeds.json); node run.mjs discover; after=$(grep -c mosque_id feeds.json)
+          if [ "$after" -lt $((before * 3 / 4)) ]; then echo "::warning::feeds dropped from $before to $after; keeping the old list"; git checkout feeds.json; fi
+          if ! git diff --quiet feeds.json; then git config user.name "Adrik Direct Reader"; git config user.email "actions@github.com"; git commit -m "feeds.json: $after feeds [skip ci]" feeds.json && git push; fi
+      - run: node run.mjs

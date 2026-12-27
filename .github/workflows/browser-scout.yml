@@ -44,6 +44,8 @@ jobs:
           node-version: 22
       - run: npm install --no-save --no-audit --no-fund playwright@1.48.2
       - run: npx playwright install --with-deps chromium
+      - run: npm install --no-audit --no-fund      # the Direct Reader's page parser (rule certified-pages)
+        working-directory: scripts/direct-reader
       - name: Answer-key check
         if: github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule == '30 10 * * 0') || (github.event_name == 'workflow_dispatch' && inputs.check)
         run: node scout.mjs --check
