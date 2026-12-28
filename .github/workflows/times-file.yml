@@ -1,0 +1,31 @@
+# Times File: today's iqama times of every mosque in one small file, for the online widget (docs/widget.html).
+# It lives alone on the branch `times` (one commit, replaced each time), so main stays clean.
+name: Times File
+on:
+  schedule:
+    - cron: "7 4,5 * * *"            # just after midnight in Toronto, summer and winter
+    - cron: "37 8-23/3 * * *"        # through the day
+  workflow_run:                      # and whenever new times were read
+    workflows: ["Direct Reader", "Browser Scout"]
+    types: [completed]
+  push:
+    branches: [main]
+    paths: ["scripts/times-file/**", ".github/workflows/times-file.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: { group: times-file, cancel-in-progress: false }
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: mkdir -p /tmp/out && node scripts/times-file/make.mjs /tmp/out/times.json
+      - name: Publish
+        run: |
+          git config user.name "Adrik Times File"; git config user.email "actions@github.com"
+          git checkout --orphan times-new; git rm -rfq --cached .; cp /tmp/out/times.json times.json
+          git add -f times.json; git commit -qm "times.json"; git push -f origin HEAD:times

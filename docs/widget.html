@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adrik</title>
+<meta name="description" content="When to leave for the next iqama at the mosques nearest to you.">
+<meta name="theme-color" content="#f6f3ea" media="(prefers-color-scheme:light)"><meta name="theme-color" content="#0c1a15" media="(prefers-color-scheme:dark)">
+<link rel="manifest" href="widget.webmanifest">
+<link rel="preload" as="fetch" crossorigin href="https://raw.githubusercontent.com/wradwan/adrik/times/times.json">
+<link rel="preconnect" href="https://router.project-osrm.org" crossorigin>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&family=Amiri&display=swap">
+<style>
+/* Adrik desktop widget: when to leave, today's five iqamas, and the nearest mosques, in a small window. */
+:root{--bg:#f6f3ea;--ink:#17251f;--muted:#5f6d66;--line:#d9d3c3;--green:#1c5a44;--soft:#dfe8e0;--gold:#8a6312;--card:#fff;--warn:#8a3b1e;--on-green:#fff;--mark:#0f3d2e;--mark-glass:#d6a243;
+  --display:"Fraunces",Georgia,serif;--body:"IBM Plex Sans",system-ui,sans-serif;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0c1a15;--ink:#efe9da;--muted:#9aa8a1;--line:#24352e;--green:#2a6e55;--soft:#1d3a2f;--gold:#d6a243;--card:#132520;--warn:#e08a63;--mark:#efe9da;--mark-glass:#b8862b;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font:14px/1.35 var(--body);padding:12px 14px;display:flex;flex-direction:column;gap:10px;user-select:none;overflow:hidden}
+button{font:inherit;color:inherit;cursor:pointer;background:none;border:0;padding:0;text-align:start}
+:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+[hidden]{display:none!important}
+.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top{display:flex;align-items:center;gap:8px}
+.top svg{width:20px;height:20px;flex:none}
+.prayer{font-family:var(--display);font-weight:700;font-size:20px}
+.ar{font-family:"Amiri",serif;color:var(--gold);font-size:18px;line-height:1}
+.now{margin-inline-start:auto;font-size:12px;color:var(--muted)}
+.icon{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;color:var(--muted);font-size:16px}
+.icon:hover{background:var(--card)}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;align-items:end}
+.k{font-size:12px;color:var(--muted)}
+.big{font-family:var(--display);font-weight:500;font-size:40px;line-height:1.05}
+.iq{text-align:end}
+.iq .v{font-family:var(--display);font-size:22px;font-weight:500;line-height:1.1}
+.due{grid-column:1/-1;font-weight:600;font-size:15px;color:var(--green);margin-top:4px}
+@media (prefers-color-scheme:dark){.due,.row .due2{color:#86c9aa!important}}
+.due.soon,.row .due2.soon{color:var(--gold)!important}
+.due.late,.row .due2.late{color:var(--warn)!important}
+.due span{font-weight:400;color:var(--muted)}
+.day{display:grid;grid-template-columns:repeat(5,1fr);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px 4px;text-align:center}
+.day div{font-size:12px;color:var(--muted)}
+.day b{display:block;font-size:14.5px;font-weight:600;color:var(--ink)}
+.day .past b{color:var(--muted);font-weight:500}
+.day .next,.day .next b{color:var(--green);font-weight:700}
+@media (prefers-color-scheme:dark){.day .next,.day .next b{color:#86c9aa}}
+.day i{display:block;width:5px;height:5px;border-radius:9px;margin:4px auto 0;background:var(--line)}
+.day .past i{background:var(--green)}
+.day .next i{width:20px;background:var(--gold)}
+.list{display:grid;gap:2px}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 10px;padding:6px 8px;border-radius:10px;width:100%;border-inline-start:4px solid transparent}
+.row:hover{background:var(--card)}
+.row[aria-pressed="true"]{background:var(--soft);border-inline-start-color:var(--green)}
+.row .n{font-weight:600}
+.row .t{font-weight:600;font-size:13px;text-align:end}
+.row .s,.row .due2{font-size:12.5px;color:var(--muted)}
+.row .due2{text-align:end;color:var(--green)}
+.row:nth-child(n+4),.row:nth-child(n+6){display:none}
+.note{font-size:12.5px;color:var(--muted)}
+.btns{display:flex;gap:8px;margin-top:auto}
+.go{flex:1;display:grid;place-items:center;background:var(--green);color:var(--on-green);text-decoration:none;font-weight:600;border-radius:10px;padding:8px;font-size:13.5px}
+.go[aria-disabled="true"]{opacity:.5;pointer-events:none}
+.ways{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.ways button{padding:0 11px;font-size:13px;color:var(--muted)}
+.ways button[aria-pressed="true"]{background:var(--soft);color:var(--ink);font-weight:600}
+.ways button:focus-visible{outline-offset:-2px}
+@media (min-height:508px){.row:nth-child(4),.row:nth-child(5){display:grid}}
+/* A window that is kept small shows the most useful parts first. */
+@media (max-height:425px){.list{display:none}}
+@media (max-height:270px){.day{display:none}}
+</style>
+</head>
+<body>
+<div class="top">
+  <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M15 54V34Q15 18 32 9Q49 18 49 34V54Z" fill="var(--mark)"/><path d="M22 22H42V25C42 31 35 34 34 37C35 40 42 43 42 49V52H22V49C22 43 29 40 30 37C29 34 22 31 22 25Z" fill="var(--mark-glass)"/><path d="M27 27H37C36 31 33.5 32.5 32 34.5C30.5 32.5 28 31 27 27Z" fill="var(--mark)"/><path d="M26.5 48.5C27.5 44.5 30.5 43 32 43C33.5 43 36.5 44.5 37.5 48.5Z" fill="var(--mark)"/></svg>
+  <span class="prayer" id="prayer">Adrik</span><span class="ar" id="ar" lang="ar">أدرك</span>
+  <span class="now num" id="now"></span>
+  <button class="icon" id="refresh" type="button" title="Refresh" aria-label="Refresh">↻</button>
+</div>
+<div class="hero">
+  <div style="min-width:0"><div class="k cut" id="label">Finding your mosque…</div><div class="big num" id="count">–:––</div></div>
+  <div class="iq"><div class="k" id="iqk">Iqama</div><div class="v num" id="iqama">–</div></div>
+  <div class="due cut" id="due">&nbsp;</div>
+</div>
+<div class="day num" id="day"></div>
+<div class="list" id="list"></div>
+<div class="note cut" id="note" hidden></div>
+<div class="btns">
+  <a class="go" id="go" href="#" target="_blank" rel="noopener" aria-disabled="true">Directions</a>
+  <div class="ways" id="ways" role="group" aria-label="How you go"></div>
+</div>
+<script>
+"use strict";
+window.early = fetch("https://raw.githubusercontent.com/wradwan/adrik/times/times.json").then(r => r.ok ? r.json() : null).catch(() => null);
+setTimeout(() => { window.early = null; }, 20000);
+// Options in the launcher's URL: ?lat=43.57&lng=-79.69 fixes the location; ?mode=walking|bicycling|transit; ?sort=iqama; ?wudu=1 (already have wudu)
+const API = "https://fbowvnwytutltsdnjcxb.supabase.co/functions/v1/today", FILE = "https://raw.githubusercontent.com/wradwan/adrik/times/times.json", ROADS = "https://router.project-osrm.org/table/v1/driving/";
+const KEYS = ["fajr","dhuhr","asr","maghrib","isha"], NAME = {fajr:"Fajr",dhuhr:"Dhuhr",asr:"Asr",maghrib:"Maghrib",isha:"Isha",jumuah:"Jumu'ah"};
+const AR = {fajr:"الفجر",dhuhr:"الظهر",asr:"العصر",maghrib:"المغرب",isha:"العشاء",jumuah:"الجمعة"};
+const MODES = {driving:"Car",walking:"Walk",bicycling:"Bike",transit:"Transit"}, MIN = 60000, MAIN_AGE = 30 * MIN;
+const $ = id => document.getElementById(id), q = new URLSearchParams(location.search || location.hash.slice(1));
+const fixed = q.get("lat") && q.get("lng") && isFinite(q.get("lat")) && isFinite(q.get("lng")) ? {lat:+q.get("lat"), lng:+q.get("lng")} : null;
+const sort = q.get("sort") === "iqama" ? "iqama" : "nearest", wudu = q.get("wudu") === "1" ? 0 : 5;
+
+// What was last known shows at once when the window opens; fresh times replace it a moment later.
+const STORE = "adrik.widget.v2", mem = {pos:null, approx:false, data:null, legs:{}, from:"", mode:"driving"};
+try { Object.assign(mem, JSON.parse(localStorage.getItem(STORE) || "{}")); } catch {}
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(mem)); } catch {} };
+if (q.get("mode") in MODES) mem.mode = q.get("mode");
+if (!(mem.mode in MODES)) mem.mode = "driving";
+if (fixed) { mem.pos = fixed; mem.approx = false; }
+let pick = null, busy = false, error = "", triedAt = 0;
+
+// The name that people say.
+const brief = name => {
+  const whole = String(name).split(/\s[-–|(]\s?|,\s/)[0].trim() || String(name);
+  if (whole.length <= 20) return whole;
+  const said = whole.replace(/\s+(?:(?:Educational|Islamic|Muslim|Community|Cultural)\s+)*(?:Cent(?:re|er)|Society|Association|Foundation|Community)(?:\s+(?:of|in)\s+.+)?$/i, "");
+  // Named after a place ("Mississauga Muslim Community Center"): only the last general word goes, and only if the name is long.
+  const own = /^(?:al[- ]|al[A-Z]|masjid |dar|bait|abu |saye|sayy|imam |nejashi|tawheed|imdadul|nouh|daleel|hadi|qasimul|icna |shalimar|alqalam|dawanet)/i.test(said);
+  const less = whole.replace(/\s+(?:Cent(?:re|er)|Society|Association)(?:\s+of\s+.+)?$/i, "");
+  return own && said.length > 2 ? said : whole.length > 24 && less.includes(" ") ? less : whole;
+};
+
+const get = async (url, ms = 10000) => { const r = await fetch(url, {signal:AbortSignal.timeout(ms)}); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); };
+const rough = async () => { try { const j = await get("https://ipapi.co/json/"); if (j.latitude && j.longitude) return {pos:{lat:j.latitude, lng:j.longitude}, approx:true}; } catch {} return null; };
+async function locate() {
+  const gps = await new Promise(res => navigator.geolocation ? navigator.geolocation.getCurrentPosition(p => res({lat:p.coords.latitude, lng:p.coords.longitude}), () => res(null), {timeout:8000, maximumAge:600000}) : res(null));
+  if (gps) return {pos:gps, approx:false};
+  if (mem.pos && !mem.approx) return null;            // keep the last good place rather than a rough one
+  return rough();
+}
+const near = (a, b) => a && b && Math.hypot(a.lat - b.lat, (a.lng - b.lng) * .72) < .003;   // about 300 m
+
+// Today's times of every mosque come in one small file, so the nearest ones are found right here with no wait for the server.
+// The server is asked right after it, and its answer wins.
+let file = null;
+const dayNow = tz => new Date().toLocaleDateString("en-CA", {timeZone:tz || undefined});
+const loadFile = async first => { const j = first && window.early ? await window.early : await get(FILE, 6000); if (j && Array.isArray(j.mosques) && j.date === dayNow(j.tz)) file = j; else file = null; return file; };
+const kmTo = (a, b) => { const r = Math.PI / 180, x = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lng - a.lng) * r / 2) ** 2; return 12742 * Math.asin(Math.sqrt(x)); };
+const route = (addr, place) => "https://www.google.com/maps/dir/?api=1&destination=" + encodeURIComponent(addr) + (place ? "&destination_place_id=" + encodeURIComponent(place) : "");
+function fromFile(p) {
+  const at = m => m == null ? null : (file.day0 + m) * MIN;
+  return file.mosques.map(m => { const spot = {lat:m.p[0], lng:m.p[1]}; return {m, spot, km:kmTo(p, spot)}; }).sort((a, b) => a.km - b.km).slice(0, 8).filter((x, i) => i < 5 || x.km < 15)
+    .map(({m, spot, km}) => ({id:m.id, name:m.n, km, spot, url:route(m.a, m.g), times:Object.fromEntries(KEYS.map((k, i) => [k, at(m.t[i])]).filter(x => x[1])), jum:m.j.map(at).sort((a, b) => a - b), fajr2:at(m.f)}));
+}
+const fromServer = j => (Array.isArray(j.mosques) ? j.mosques : []).filter(m => m && Array.isArray(m.prayers)).map(m => {
+  const times = {}, base = m.prayers.find(x => x.at && x.time), mins = t => +t.split(":")[0] * 60 + +t.split(":")[1];
+  for (const x of m.prayers) if (KEYS.includes(x.prayer) && x.at) times[x.prayer] = x.at;
+  const jum = (j.friday && Array.isArray(m.jumuah) ? m.jumuah : []).filter(x => x && /^\d{1,2}:\d{2}/.test(x.time)).map(x => x.at || (base ? base.at + (mins(x.time) - mins(base.time)) * MIN : null)).filter(Boolean).sort((a, b) => a - b);
+  let u = null; try { u = new URL(m.maps_url).searchParams; } catch {}
+  const f = file && file.mosques.find(x => x.id === m.id);
+  return {id:String(m.id), name:String(m.name), km:+m.distance_km, times, jum, fajr2:m.tomorrow_fajr?.at || null, spot:f ? {lat:f.p[0], lng:f.p[1]} : null, url:route(u?.get("query") || m.address || m.name, u?.get("query_place_id"))};
+});
+function show(list, date, p) {
+  const from = p.lng.toFixed(3) + "," + p.lat.toFixed(3);
+  if (mem.from !== from) { mem.legs = {}; mem.from = from; }
+  mem.data = {date, at:Date.now(), list}; error = ""; save(); draw();
+}
+async function roads(p) {
+  // The road to each mosque, asked for once per place.
+  const from = mem.from, ask = mem.data.list.filter(m => m.spot && !mem.legs[m.id]);
+  if (ask.length) try {
+    const r = await get(`${ROADS}${from};${ask.map(m => m.spot.lng + "," + m.spot.lat).join(";")}?sources=0&annotations=duration,distance`, 6000);
+    ask.forEach((m, i) => { const sec = r.durations?.[0]?.[i + 1], met = r.distances?.[0]?.[i + 1]; if (typeof sec === "number" && typeof met === "number" && mem.from === from) mem.legs[m.id] = {sec, km:met / 1000}; });
+    save(); draw();
+  } catch { /* the straight line plus a third stands in */ }
+}
+async function loadTimes(first) {
+  const p = mem.pos;
+  const server = get(`${API}?lat=${p.lat.toFixed(3)}&lng=${p.lng.toFixed(3)}&n=5`).catch(e => { console.warn(e); return null; });
+  try { await loadFile(first); } catch { file = null; }
+  if (p !== mem.pos) return;
+  if (file) { show(fromFile(p), file.date, p); roads(p); }
+  const j = await server;
+  if (p !== mem.pos) return;
+  if (!j || !Array.isArray(j.mosques)) { if (!file) throw new Error("no answer"); return; }
+  const fresh = fromServer(j), ids = new Set(fresh.map(m => m.id));
+  show([...fresh, ...(file && file.date === j.date ? fromFile(p).filter(m => !ids.has(m.id)) : [])], j.date, p); await roads(p);
+}
+async function run(force) {
+  if (busy) return; busy = true; triedAt = Date.now(); $("refresh").disabled = true;
+  try {
+    const first = mem.pos ? loadTimes(true).catch(fail) : null;
+    if (!fixed && (force || !first || !run.placed)) {
+      // First time here: while the browser asks about location, show the mosques near the network's rough place.
+      const wait = mem.pos ? 0 : setTimeout(async () => { const g = await rough(); if (g && !mem.pos) { mem.pos = g.pos; mem.approx = true; loadTimes(true).catch(fail); } }, 1200);
+      const l = await locate(); clearTimeout(wait); run.placed = true; await first;
+      if (l) { const moved = !near(l.pos, mem.pos); mem.approx = l.approx; if (moved) { mem.pos = l.pos; pick = null; if (file) show(fromFile(l.pos), file.date, l.pos); await loadTimes(true); } save(); }
+      else if (!mem.pos) error = "Allow location, or put ?lat=&lng= in the launcher";
+    } else await first;
+  } catch (e) { fail(e); } finally { busy = false; $("refresh").disabled = false; draw(); }
+}
+const fail = e => { error = "Couldn't reach Adrik"; console.warn(e); };
+
+// ---- time ----
+const clock = (at, short) => { const s = new Date(at).toLocaleTimeString("en-US", {hour:"numeric", minute:"2-digit"}); return short ? s.replace(/\s?[AP]M/, "") : s; };
+const dayKey = at => new Date(at).toDateString();
+const trip = m => { const leg = mem.legs[m.id], km = leg ? leg.km : m.km * 1.3, pace = v => Math.max(1, Math.round(km / v * 60));
+  return mem.mode === "driving" ? (leg ? Math.max(1, Math.round(leg.sec / 60)) : pace(30)) : pace({walking:4.8, bicycling:15, transit:18}[mem.mode]); };
+const extra = () => wudu + (mem.mode === "driving" ? 3 : mem.mode === "bicycling" ? 1 : 0);
+const eventsOf = m => { const out = [];
+  for (const k of KEYS) if (k === "dhuhr" && m.jum.length) for (const at of m.jum) out.push({k:"jumuah", at}); else if (m.times[k]) out.push({k, at:m.times[k]});
+  if (m.fajr2) out.push({k:"fajr", at:m.fajr2}); return out; };
+const withLeave = (m, e) => { const t = trip(m); return {...e, m, t, by:e.at - (t + extra()) * MIN, last:e.at - t * MIN}; };
+const say = (e, now) => now < e.by ? ["Leave by " + clock(e.by), e.by - now < 15 * MIN ? "soon" : ""] : now < e.last ? ["Leave now", "soon"] : ["You'd be late", "late"];
+const left = ms => { const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, p = x => String(x).padStart(2, "0"); return h ? `${h}:${p(m)}:${p(s % 60)}` : `${m}:${p(s % 60)}`; };
+const span = ms => { const m = Math.max(1, Math.round(ms / MIN)); return m < 60 ? m + " min" : `${Math.floor(m / 60)} h ${m % 60} min`; };
+
+// The mosque that shows: the one that was clicked, else the nearest whose jama'ah can still be caught, for the soonest prayer.
+function choose(list, now) {
+  const m = list.find(x => x.id === pick), next = x => eventsOf(x).find(e => e.at > now);
+  if (m && next(m)) return withLeave(m, next(m));
+  const can = list.map(x => eventsOf(x).map(e => withLeave(x, e)).find(e => e.last > now)).filter(Boolean);
+  if (!can.length) return null;
+  const slot = e => dayKey(e.at) + (e.k === "jumuah" ? "dhuhr" : e.k), soonest = slot(can.reduce((a, b) => b.at < a.at ? b : a));
+  return can.filter(e => slot(e) === soonest).sort((a, b) => sort === "iqama" ? a.at - b.at || a.t - b.t : a.t - b.t || a.m.km - b.m.km)[0];
+}
+let hero = null;
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+
+function draw() {
+  const now = Date.now(), list = mem.data ? mem.data.list : [], focus = document.activeElement?.dataset?.id;
+  hero = list.length ? choose(list, now) : null;
+  const go = $("go"), note = $("note");
+  if (!hero) {
+    $("prayer").textContent = "Adrik"; $("ar").textContent = "أدرك"; $("count").textContent = "–:––"; $("iqama").textContent = "–";
+    $("label").textContent = busy ? "Finding your mosque…" : error ? "No times now" : list.length ? "Getting today's times…" : "No mosque with times nearby"; $("due").textContent = "\u00a0"; $("due").className = "due";
+    $("day").hidden = true; $("list").replaceChildren(); go.setAttribute("aria-disabled", "true"); go.removeAttribute("href");
+  } else {
+    const e = hero, m = e.m, tmr = dayKey(e.at) !== dayKey(now);
+    $("prayer").textContent = NAME[e.k]; $("ar").textContent = AR[e.k];
+    $("label").textContent = "at " + brief(m.name); $("label").title = m.name;
+    $("iqk").textContent = (e.k === "jumuah" ? "Khutbah" : "Iqama") + (tmr ? " tomorrow" : ""); $("iqama").textContent = clock(e.at);
+    // Today's five at this mosque. A list kept from yesterday has no row for today, so it stays hidden until the new one is in.
+    const evs = eventsOf(m), seen = {}, cells = [];
+    if (evs.some(x => dayKey(x.at) === dayKey(now) && x.at !== m.fajr2)) for (const k of KEYS) {
+      const x = k === "dhuhr" && m.jum.length ? evs.find(v => v.k === "jumuah" && v.at > now) || evs.find(v => v.k === "jumuah") : evs.find(v => v.k === k);
+      const c = el("div", !x ? "" : x.at === e.at ? "next" : x.at <= now ? "past" : "", NAME[x ? x.k : k]); c.append(el("b", "", x ? clock(x.at, true) : "–"), el("i")); cells.push(c);
+    }
+    $("day").hidden = !cells.length; $("day").replaceChildren(...cells);
+    let rows = [...list].sort((a, b) => trip(a) - trip(b) || a.km - b.km);
+    if (rows.indexOf(m) > 2) { rows = rows.filter(x => x !== m); rows.splice(2, 0, m); }
+    $("list").replaceChildren(...rows.map(x => {
+      const on = x === m, nx = on ? e : (v => v && withLeave(x, v))(eventsOf(x).find(v => v.at > now)), b = el("button", "row"); b.type = "button"; b.dataset.id = x.id; b.title = x.name; b.setAttribute("aria-pressed", on);
+      const s = nx ? say(nx, now) : ["", ""];
+      b.append(el("span", "n cut", brief(x.name)), el("span", "t num", nx ? NAME[nx.k] + " " + clock(nx.at) : "No time"), el("span", "s", `${(mem.legs[x.id]?.km ?? x.km).toFixed(1)} km · ~${trip(x)} min`), el("span", "due2 num " + s[1], s[0]));
+      return b;
+    }));
+    if (focus) $("list").querySelector(`[data-id="${CSS.escape(focus)}"]`)?.focus();
+    if (m.url) { go.href = m.url + "&travelmode=" + mem.mode; go.removeAttribute("aria-disabled"); } else { go.removeAttribute("href"); go.setAttribute("aria-disabled", "true"); }
+  }
+  const age = mem.data ? now - mem.data.at : 0;
+  const words = error && age > 2 * MAIN_AGE ? `${error}. Times are ${span(age)} old` : error && !mem.data ? error : mem.approx ? "Rough location, from your network" : "";
+  note.textContent = words; note.hidden = !words;
+  for (const b of $("ways").children) b.setAttribute("aria-pressed", b.dataset.by === mem.mode);
+  tick();
+}
+let shown = "";
+function tick() {
+  const now = Date.now(); $("now").textContent = clock(now);
+  if (!hero) { document.title = "Adrik"; return; }
+  $("count").textContent = left(hero.at - now);
+  const [words, cls] = say(hero, now), due = $("due"); due.className = "due cut " + cls;
+  due.replaceChildren(words, el("span", "", now < hero.by ? ` · in ${span(hero.by - now)}` : now < hero.last ? ` · ~${hero.t} min away` : ""));
+  document.title = `${words} · ${NAME[hero.k]} ${clock(hero.at)}`;   // also in the taskbar
+  const state = hero.m.id + hero.at + words; if (shown && state !== shown) { shown = state; draw(); } shown = state;
+}
+function beat() {
+  const now = Date.now();
+  if (hero && now >= (pick ? hero.at : hero.last)) { pick = pick && now >= hero.at ? null : pick; draw(); } else tick();
+  if (Math.floor(now / 1000) % 30 === 0) draw();
+  const d = mem.data, old = !d || now - d.at > MAIN_AGE || d.date !== new Date(now).toLocaleDateString("en-CA");
+  if (old && !busy && now - triedAt > MIN) run();
+}
+for (const by of Object.keys(MODES)) if (by !== "transit" || mem.mode === "transit") { const b = el("button", "", MODES[by]); b.type = "button"; b.dataset.by = by; b.onclick = () => { mem.mode = by; save(); draw(); }; $("ways").append(b); }
+$("list").addEventListener("click", ev => { const b = ev.target.closest("button"); if (b) { pick = b.dataset.id === pick ? null : b.dataset.id; draw(); } });
+$("refresh").addEventListener("click", () => run(true));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { draw(); beat(); } });
+// Chrome reopens an app window at its old size, which was too short for the new layout.
+if (matchMedia("(display-mode: standalone)").matches || !window.locationbar?.visible) try { if (!localStorage.getItem(STORE + ".sized")) { window.resizeTo(380, 575); localStorage.setItem(STORE + ".sized", "1"); } } catch {}
+// Online, a copy of the page is kept on the computer: it opens at once, also with no internet.
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js", {scope:"widget.html"}).catch(() => {});
+draw(); run(); setInterval(beat, 1000);
+</script>
+</body>
+</html>
