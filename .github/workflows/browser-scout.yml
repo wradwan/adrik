@@ -4,10 +4,8 @@
 name: Browser Scout
 on:
   schedule:
-    # GitHub often starts scheduled runs hours late, so there are three spread-out runs on odd minutes; each reads
-    # only the mosques still missing today's times, so a run after a good one is short.
-    - cron: "17 8 * * *"    # 3:17 am Toronto (EST): right after the 3 am Scout
-    - cron: "41 11 * * *"   # 6:41 am Toronto: before most Dhuhr iqamas
+    # The database starts the daily runs on time, at 5:45 and 10:45 am Toronto (rule punctual-jobs, migration 011).
+    # GitHub's own schedule, often hours late, keeps one run a day as a backup.
     - cron: "23 16 * * *"   # 11:23 am Toronto: sites that post the day's times late
     - cron: "30 10 * * 0"   # Sunday 5:30 am Toronto: answer-key check (regression test)
   push:                     # Scout code changed: re-check every answer key (regression test)

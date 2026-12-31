@@ -7,6 +7,8 @@ day and model: tokens and USD) and usage/anthropic_status.json, and prints a one
   python3 scripts/usage/usage_meter.py [--days 31]
 Without a key it writes the CSV header only and says so. ADRIK_ANTHROPIC_KEY_ID (optional) limits the token counts to
 Adrik's own API key; costs are for the whole organization (the cost report cannot be split by key).
+It also writes usage/anthropic_by_key_daily.csv: tokens per day, API key name and model, with an estimated cost from list
+prices, and the tokens that went in very large prompts (over 200,000 tokens), which are nearly always a mistake.
 """
 import argparse, csv, json, os, sys, urllib.error, urllib.parse, urllib.request
 from collections import defaultdict
@@ -43,6 +45,44 @@ def get(path, params, key):
         if not d.get("has_more"):
             return out
         page = d.get("next_page")
+
+
+# USD per million tokens (input, output), list prices; Haiku 5.5 costs more above 100,000 prompt tokens. The usage report only
+# separates prompts over 200,000, so Haiku prompts of 100,000-200,000 tokens are estimated a little low.
+PRICE = {"claude-haiku-5-5": ((0.1, 0.5), (0.5, 2.5)), "claude-sonnet-5-5": ((2, 10), (2, 10))}
+
+
+def by_key(start, key, outdir):
+    """Tokens and estimated cost per day, API key and model. Key values are never fetched or written, only their names."""
+    try:
+        names = {k["id"]: k.get("name") or k["id"] for k in get("/v1/organizations/api_keys", [("limit", "100")], key)}
+    except SystemExit:
+        names = {}
+    rows = defaultdict(lambda: defaultdict(float))
+    q = [("starting_at", start), ("bucket_width", "1d"), ("limit", "31")] + [("group_by[]", g) for g in ("api_key_id", "model", "context_window")]
+    for b in get("/v1/organizations/usage_report/messages", q, key):
+        for r in b.get("results", []):
+            m, kid = r.get("model") or "other", r.get("api_key_id")
+            cc = r.get("cache_creation") or {}
+            inp, out = r.get("uncached_input_tokens") or 0, r.get("output_tokens") or 0
+            write, read = (cc.get("ephemeral_5m_input_tokens") or 0) + (cc.get("ephemeral_1h_input_tokens") or 0), r.get("cache_read_input_tokens") or 0
+            big = r.get("context_window") == "200k-1M"
+            x = rows[(b["starting_at"][:10], names.get(kid, kid or "no key (Console)"), m)]
+            x["input"] += inp + write + read; x["output"] += out
+            if big:
+                x["big"] += inp + write + read
+            if m in PRICE:
+                p = PRICE[m][1 if big else 0]
+                x["usd"] += ((inp + 1.25 * write + 0.1 * read) * p[0] + out * p[1]) / 1e6
+            elif inp + write + read + out:
+                x["unpriced"] = 1
+    with open(os.path.join(outdir, "anthropic_by_key_daily.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["date", "api_key", "model", "input_tokens", "output_tokens", "very_large_prompt_tokens", "est_cost_usd"])
+        for k in sorted(rows):
+            x = rows[k]
+            w.writerow(list(k) + [int(x["input"]), int(x["output"]), int(x["big"]), "" if x["unpriced"] else f"{x['usd']:.4f}"])
+    return rows
 
 
 def main():
@@ -90,8 +130,19 @@ def main():
             x = rows[(d, m)]
             w.writerow([d, m] + [int(x[c]) for c in cols[2:6]] + [f"{x['cost_usd']:.4f}"])
     last7 = sum(x["cost_usd"] for (d, m), x in rows.items() if d >= (now - timedelta(days=7)).strftime("%Y-%m-%d"))
+    keys = by_key(start, key, a.outdir)
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    per = defaultdict(float)
+    for (d, k, m), x in keys.items():
+        if d == yesterday:
+            per[k] += x["usd"]
+    big = sum(x["big"] for (d, k, m), x in keys.items() if d == yesterday)
     json.dump({"at": now.isoformat(timespec="seconds"), "state": "ok", "rows": len(rows), "key_filter": bool(key_id)}, open(status_path, "w"))
     print(f"{csv_path}: {len(rows)} day/model row(s); last 7 days ${last7:.2f}")
+    print(f"{yesterday} by key (estimate): " + (", ".join(f"{k} ${v:.2f}" for k, v in sorted(per.items())) or "nothing used"))
+    if big:
+        print(f"WARNING: {int(big)} tokens on {yesterday} went in prompts over 200,000 tokens")
 
 
-main()
+if __name__ == "__main__":
+    main()

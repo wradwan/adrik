@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 REPO, WORKFLOW, TZ = "wradwan/adrik", "browser-scout.yml", ZoneInfo("America/Toronto")
 ACCOUNT = re.compile(r"authentication_error|invalid x-api-key|credit balance|insufficient[_ ](quota|credits)|billing|permission_error|No auth credentials|Payment Required", re.I)
-USAGE = re.compile(r"\[([^\]]*?), (\d+)\+(\d+) tokens, ≈\$([\d.]+)\]")
+USAGE = re.compile(r"\[([^\]]*?), (\d+)\+(\d+) tokens, ≈\$([\d.]+)(?:;[^\]]*)?\]")   # Scout v28+ adds "; sent on: …" or "; first read …"
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")
 
 

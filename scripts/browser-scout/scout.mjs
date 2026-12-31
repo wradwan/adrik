@@ -275,6 +275,7 @@ const fits = (im) => { const d = imageSize(Buffer.from(im.data, "base64")); retu
 // Rule focus-text: Claude is billed per token, and most of a page's text (menus, news, donation appeals, footers) has
 // nothing to do with prayer times. Only the lines near a prayer word, a clock time or a schedule word are sent, with a
 // few lines of context each side; section headers are always kept and skipped stretches become "…".
+// Same text as supabase/functions/scout/focus.ts (spend.test.mjs checks it).
 const KEY_LINE = /\b(fa?jr|subh|dh?uh?r|zuhr|zohr|asr|magh?rib|isha|jumu?'?ah?|jumm?ah?|khutb|iqam|iqaam|adhan|athan|azan|jama'?a?h?|jamaat|salah|salat|namaz|prayers?|sunrise|shuruq|taraweeh|ramadan|eid|timetable|schedule)|\d{1,2}\s?[:.]\s?\d{2}|الصلاة|اوقات|الفجر|الظهر|العصر|المغرب|العشاء|الجمعة/i;
 const CLOCK = /\b\d{1,2}\s?[:.]\s?\d{2}\b/;
 function focusText(text, around = 6, max = 40_000) {
@@ -413,16 +414,18 @@ try {
   // Rule parallel-reads: daily runs read SCOUT_CONCURRENCY sites at once (each in its own browser context), so the
   // whole GTA list fits in one run; the answer-key check stays one at a time so its log reads in order.
   const WORKERS = flag("--check") ? 1 : Math.max(1, Number(process.env.SCOUT_CONCURRENCY ?? 4));
-  let next = 0, skipped = 0;
+  let next = 0, skipped = 0, noClaude = false, waiting = 0;
   const readOne = async (t) => {
     const t0 = Date.now();
     const h = hist[t.id];
     if (ECONOMY && h) {
       const last3 = (h.outcomes ?? []).slice(-3);
       if (last3.length === 3 && last3.every((o) => o.kind !== "times") && Date.now() - Date.parse(last3[2].at) < 7 * DAY) {
-        economySkips++; console.log(`• ${t.name ?? t.website}: skipped — no usable times in its last 3 reads; next read after ${new Date(Date.parse(last3[2].at) + 7 * DAY).toISOString().slice(0, 10)} (rule read-economy)`); return;
+        economySkips++; console.log(`• ${t.name ?? t.website}: skipped — no daily times in its last 3 reads; next read after ${new Date(Date.parse(last3[2].at) + 7 * DAY).toISOString().slice(0, 10)} (rule read-economy)`); return;
       }
     }
+    // Rule account-errors: without a working Claude account only the pages trusted without AI are still read.
+    if (noClaude && !certified(h)) { waiting++; return; }
     try {
       const cap = await captureLimited(browser, t.website);
       const live = (k) => k.mosque_id === t.id && !k.image && !k.doc;
@@ -461,22 +464,29 @@ try {
         if (h?.hash === hash && h.multiDay && Date.now() - Date.parse(h.hashAt) < 7 * DAY) {
           economySkips++; console.log(`• ${t.name ?? t.website}: unchanged since ${h.hashAt.slice(0, 10)}, when its times for the coming days were stored — not re-read (rule read-economy)`); return;
         }
+        // The same page gives the same answer: when its last read found no daily times, it is read again only once it changes.
+        if (h?.hash === hash && h.daily === false && Date.now() - Date.parse(h.hashAt) < 7 * DAY) {
+          economySkips++; console.log(`• ${t.name ?? t.website}: unchanged since ${h.hashAt.slice(0, 10)}, when it had no daily times — not re-read (rule read-economy)`); return;
+        }
         // Rule focus-text: a page with no clock time in its text and no timetable image (only the fallback screenshot of
         // the home page) almost never yields times, so it goes to Claude at most once a week.
         const blind = !CLOCK.test(cap.text) && cap.images.every((i) => i.why === "top of home page");
         if (blind && h?.blindAt && Date.now() - Date.parse(h.blindAt) < 7 * DAY) {
           economySkips++; console.log(`• ${t.name ?? t.website}: no times on the page — not sent to Claude; next try after ${new Date(Date.parse(h.blindAt) + 7 * DAY).toISOString().slice(0, 10)} (rule focus-text)`); return;
         }
+        if (noClaude) { waiting++; return; }
         if (claudeCalls >= MAX_CLAUDE) { capReached = true; return; }
         if (blind) (hist[t.id] ??= { outcomes: [] }).blindAt = new Date().toISOString();
         claudeCalls++;
       }
-      const res = await call({ mode: "ingest", mosque_id: t.id, url: t.website, text: cap.text, images: cap.images.map(({ media_type, data }) => ({ media_type, data })) });
+      const res = await call({ mode: "ingest", check: flag("--check"), mosque_id: t.id, url: t.website, text: cap.text, images: cap.images.map(({ media_type, data }) => ({ media_type, data })) });
       if (ECONOMY) {
-        const kind = res.jumuah > 0 || (res.stored_as === "iqama" && res.rows + res.rules > 0) ? "times" : res.stored_as && res.stored_as !== "iqama" ? "held" : "none";
+        // Jumu'ah alone counts apart ("jumuah"): such a site is read once a week, not on every run.
+        const daily = res.stored_as === "iqama" && res.rows + res.rules > 0 && res.covers_ahead !== false;
+        const kind = daily ? "times" : res.jumuah > 0 ? (t.jumuah_only ? "times" : "jumuah") : res.stored_as && res.stored_as !== "iqama" ? "held" : "none";
         const e = (hist[t.id] ??= { outcomes: [] });
         e.outcomes = [...e.outcomes, { at: new Date().toISOString(), kind }].slice(-5);
-        e.hash = hash; e.hashAt = new Date().toISOString();
+        e.hash = hash; e.hashAt = new Date().toISOString(); e.daily = daily;
         if (row && res.stored_as === "iqama") {
           if (sameDaily(row, res.resolved_today)) { e.cert = [...(e.cert ?? []).filter((x) => x.at !== today), { at: today }].slice(-6); e.direct = row; }
           else { e.cert = []; console.log(`  ↳ ${t.name}: page parser ${[row.fajr, row.dhuhr, row.asr, row.isha].join(" ")} vs Claude ${["fajr", "dhuhr", "asr", "isha"].map((p) => res.resolved_today?.[p]).join(" ")} — not trusted, worth a look`); }
@@ -496,7 +506,7 @@ try {
           : compare(key, res.resolved_today).concat(res.stored_as && res.stored_as !== "iqama" ? [`stored as ${res.stored_as}`] : []));
       } else console.log(line);
     } catch (e) {
-      if (ACCOUNT_ERR.test(String(e))) { accountError ??= `${t.name ?? t.website}: ${String(e).slice(0, 300)}`; next = targets.length; return; }
+      if (ACCOUNT_ERR.test(String(e))) { accountError ??= `${t.name ?? t.website}: ${String(e).slice(0, 300)}`; if (ECONOMY) noClaude = true; else next = targets.length; return; }
       fails++; console.log(`• ${t.name ?? t.website}: ERROR ${String(e).slice(0, 200)}`);
     }
   };
@@ -513,8 +523,8 @@ try {
   }
   if (spend.reads) console.log(`Browser Scout: Claude cost this run ≈ $${spend.usd.toFixed(3)} for ${spend.reads} read(s) (${spend.input} input + ${spend.output} output tokens; ${spend.escalated} sent on to the stronger model)`);
   if (accountError) {
-    console.log(`::error title=Claude account problem — no mosque was read::${accountError.replace(/\n/g, " ")}`);
-    console.log(`\nBrowser Scout stopped: Claude refused the Scout's API key or the account is out of credit. Every read would fail the same way.\nFix: in the Anthropic Console check the credit balance and create a new API key, then set it as the ANTHROPIC_API_KEY secret of the Supabase project (Edge Functions → Secrets).`);
+    console.log(`::error title=Claude account problem — no mosque was read by Claude::${accountError.replace(/\n/g, " ")}`);
+    console.log(`\nBrowser Scout stopped using Claude: it refused the Scout's API key or the account is out of credit. ${waiting} mosque(s) wait; ${directReads} were still read without AI.\nFix: in the Anthropic Console check the credit balance and create a new API key, then set it as the ANTHROPIC_API_KEY secret of the Supabase project (Edge Functions → Secrets).`);
     process.exitCode = 1;
   }
   // Fixtures: screenshots ("image") and timetable PDFs ("doc") a community member sent, re-read every check with all

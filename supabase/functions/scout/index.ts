@@ -37,15 +37,32 @@
 // v29: Direct Reader — mode "direct" stores times read exactly from a mosque's own feed or a proven page, with no AI model
 //   (scripts/direct-reader). Mosques fed this way are skipped here, and read by Claude once a week for Jumu'ah and as an audit.
 //   A page with no prayer times on it no longer goes to Claude, and an empty read is not repeated by the stronger model.
+// v30: spending limits (spend.ts) — an oversized PDF is never sent to a model (rule prompt-limit); the stronger model reads a
+//   mosque at most once a day, and once a week when it keeps finding no daily times (rule strong-read-limit); a page already
+//   read today and unchanged is not read again (rule unchanged-but-today); the Browser Scout can have its own API key.
+//   The plain reader sends only the text near prayer times and leaves unsure pages to the Browser Scout (rule plain-first-model);
+//   the stronger model has a daily budget (rule daily-budget); "force" needs a trusted caller.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose@5.9.6";
 import adhan from "npm:adhan@4.4.3";
 import { collect, type Doc } from "./collect.ts";
 import { READ_RULES } from "./rules.ts";
+import { coversAhead, fitDocs, notedUsd, plainWaits, readMark, strongAllowed, type StrongRead } from "./spend.ts";
+import { focusText } from "./focus.ts";
 
 const OR_KEY = Deno.env.get("OPENROUTER_API_KEY");
 const AN_KEY = Deno.env.get("ANTHROPIC_API_KEY");
+// Optional second key, so the bill shows the Browser Scout apart from the plain Scout. Without it both use AN_KEY.
+const AN_KEY_BROWSER = Deno.env.get("ANTHROPIC_API_KEY_BROWSER") ?? AN_KEY;
+// Rule prompt-limit: the largest prompt sent with PDFs attached (Haiku 5.5 costs five times more above 100,000 tokens).
+const MAX_PROMPT = Number(Deno.env.get("SCOUT_MAX_PROMPT_TOKENS") ?? 60_000);
+const STRONG_PER_DAY = Number(Deno.env.get("SCOUT_STRONG_PER_DAY") ?? 1);
+// Rule daily-budget: the stronger model stops for the day at this many (estimated) dollars; the plain reader at this many reads.
+const STRONG_DAILY_USD = Number(Deno.env.get("SCOUT_STRONG_DAILY_USD") ?? 0.35);
+const PLAIN_READS_PER_DAY = Number(Deno.env.get("SCOUT_PLAIN_READS_PER_DAY") ?? 300);
+const dayStart = (tz: string) => { const f = new Intl.DateTimeFormat("en-CA", { timeZone: tz, hour12: false, hour: "2-digit", minute: "2-digit" }).format(new Date()).split(":").map(Number);
+  return new Date(Date.now() - ((f[0] % 24) * 60 + f[1] + 1) * 60_000).toISOString(); };
 // Rule model-tiers: the fast, low-cost model reads first; only a read it is unsure of goes to the stronger model.
 // Rule model-providers: a model id with a slash ("google/gemini-…", "anthropic/claude-…") is read through OpenRouter
 // (OPENROUTER_API_KEY); a plain Claude id ("claude-haiku-5-5") goes straight to the Claude API (ANTHROPIC_API_KEY).
@@ -110,7 +127,7 @@ const SCHEMA = {
 type Img = { media_type: string; data: string };
 // deno-lint-ignore no-explicit-any
 type Out = Record<string, any>;
-type Att = { images: Img[]; docs: Pick<Doc, "media_type" | "data">[] };
+type Att = { images: Img[]; docs: Pick<Doc, "media_type" | "data">[]; key?: string };
 
 const userMsg = (text: string, mosqueName: string, today: string, browser: boolean) =>
   `Mosque: ${mosqueName}. Today is ${today}. Extract this month and next month if published. Call emit_timetable with the result.` +
@@ -148,20 +165,32 @@ async function extractOpenRouter(model: string, text: string, mosqueName: string
   return out;
 }
 
-async function extractAnthropic(model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
-  const content = [{ type: "text", text: userMsg(text, mosqueName, today, browser) },
+// Rule prompt-cache: the rulebook and the schema are the same on every read, so they are cached (tools and system
+// come first in the prompt; the breakpoint on the system block covers both).
+const anthropicPrompt = (model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) => ({
+  model, system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
+  tools: [{ name: "emit_timetable", description: "Return the extracted iqama schedule.", input_schema: SCHEMA }],
+  messages: [{ role: "user", content: [{ type: "text", text: userMsg(text, mosqueName, today, browser) },
     ...att.images.map((i) => ({ type: "image", source: { type: "base64", media_type: i.media_type, data: i.data } })),
-    ...att.docs.map((d) => ({ type: "document", source: { type: "base64", media_type: "application/pdf", data: d.data } }))];
+    ...att.docs.map((d) => ({ type: "document", source: { type: "base64", media_type: "application/pdf", data: d.data } }))] }],
+});
+const anthropicHeaders = (att: Att) => ({ "x-api-key": (att.key ?? AN_KEY)!, "anthropic-version": "2023-06-01", "content-type": "application/json" });
+// Rule prompt-limit: how large this prompt would be, from the token counting endpoint (no charge). null = could not be counted.
+async function countTokens(text: string, mosqueName: string, today: string, att: Att, browser: boolean): Promise<number | null> {
+  if (!(att.key ?? AN_KEY)) return null;
+  try {
+    const model = viaOpenRouter(MODEL) ? "claude-haiku-5-5" : MODEL;
+    const r = await fetch("https://api.anthropic.com/v1/messages/count_tokens", { method: "POST", headers: anthropicHeaders(att),
+      body: JSON.stringify(anthropicPrompt(model, text, mosqueName, today, att, browser)), signal: AbortSignal.timeout(30_000) });
+    const n = r.ok ? (await r.json()).input_tokens : null;
+    return typeof n === "number" ? n : null;
+  } catch { return null; }
+}
+
+async function extractAnthropic(model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
   const r = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "x-api-key": AN_KEY!, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({
-      // Rule prompt-cache: the rulebook and the schema are the same on every read, so they are cached (tools and system
-      // come first in the prompt; the breakpoint on the system block covers both).
-      model, max_tokens: 8000, system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
-      tools: [{ name: "emit_timetable", description: "Return the extracted iqama schedule.", input_schema: SCHEMA }],
-      messages: [{ role: "user", content }],
-    }),
+    method: "POST", headers: anthropicHeaders(att),
+    body: JSON.stringify({ ...anthropicPrompt(model, text, mosqueName, today, att, browser), max_tokens: 8000 }),
   });
   const j = await r.json();
   if (!r.ok) throw new Error(JSON.stringify(j));
@@ -190,18 +219,20 @@ async function auditFeed(db: SupabaseClient, m: Out, out: Out, today: string) {
   const got = resolvedFor(out, today) as Record<string, unknown>;
   const diff = (data ?? []).filter((r) => r.prayer !== "maghrib" && /^\d/.test(String(got[r.prayer] ?? "")) && String(got[r.prayer]).padStart(5, "0") !== r.iqama_time.slice(0, 5))
     .map((r) => `${r.prayer} feed ${r.iqama_time.slice(0, 5)}, page read ${got[r.prayer]}`);
-  out.months = []; out.rules = []; out.second_jamaah = [];
+  out.months = []; out.rules = []; out.second_jamaah = []; out._audit = true;
   out.notes = `[Audit of the direct feed: ${diff.length ? "DIFFERENT — " + diff.join("; ") : "same"}. Daily times stay the feed's.] ${out.notes ?? ""}`.trim();
 }
 function extractWith(model: string, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
   if (viaOpenRouter(model)) { if (!OR_KEY) throw new Error(`${model} needs OPENROUTER_API_KEY`); return extractOpenRouter(model, text, mosqueName, today, att, browser); }
-  if (!AN_KEY) throw new Error(`${model} needs ANTHROPIC_API_KEY`);
+  if (!(att.key ?? AN_KEY)) throw new Error(`${model} needs ANTHROPIC_API_KEY`);
   return extractAnthropic(model, text, mosqueName, today, att, browser);
 }
 // Rule model-tiers: read with MODEL; when that read is unsure (its confidence under ESCALATE_BELOW, or the adhan check
 // cannot tell adhan from iqama), read again with MODEL_STRONG and keep the stronger read. Both reads' tokens are counted,
 // and the reason for the second read is returned so each run shows why reads were sent on.
-async function extract(m: Out, text: string, mosqueName: string, today: string, att: Att, browser: boolean) {
+// Rule strong-read-limit: `mayUseStrong` says whether this mosque may have a second read now. When it may not, the unsure
+// first read is returned marked `_unsure`, and the caller stores none of its times.
+async function extract(m: Out, text: string, mosqueName: string, today: string, att: Att, browser: boolean, mayUseStrong: () => Promise<string | null>) {
   const first = await extractWith(MODEL, text, mosqueName, today, att, browser);
   const low = (first.confidence ?? 0) < ESCALATE_BELOW, unclear = adhanVerdict(m, first).verdict === "unclear";
   first._first = { confidence: first.confidence ?? null };
@@ -210,11 +241,30 @@ async function extract(m: Out, text: string, mosqueName: string, today: string, 
   if (empty && !hasTimes(text) && !att.docs.length && att.images.length <= 1) return first;
   if (!(low || unclear) || !MODEL_STRONG || MODEL_STRONG === MODEL) return first;
   const why = [low ? `confidence ${first.confidence ?? "?"} < ${ESCALATE_BELOW}` : "", unclear ? "adhan check unclear" : ""].filter(Boolean).join(" and ");
+  const wait = await mayUseStrong();
+  if (wait) { first._unsure = `${why}; ${wait}`; return first; }
   const second = await extractWith(MODEL_STRONG, text, mosqueName, today, att, browser);
   second._usage = [...first._usage, ...second._usage];
   second._first = { confidence: first.confidence ?? null, escalated: why };
   second.notes = `${second.notes ?? ""} [Read again with ${MODEL_STRONG}: ${MODEL} was unsure (${why}).]`.trim();
   return second;
+}
+// Rule strong-read-limit: null = the stronger model may read this mosque now, otherwise why not.
+// Counted apart for each reader: the plain reader sees only text, the Browser Scout also sees screenshots.
+async function strongGate(db: SupabaseClient, m: Out, kind: "website" | "browser"): Promise<string | null> {
+  const { data } = await db.from("sources").select("fetched_at,notes").eq("mosque_id", m.id).eq("kind", kind).eq("model", MODEL_STRONG).order("fetched_at", { ascending: false }).limit(10);
+  const wait = strongAllowed((data ?? []) as StrongRead[], new Date(), m.tz ?? "America/Toronto", STRONG_PER_DAY);
+  if (wait) return wait;
+  const { data: spent } = await db.from("sources").select("notes").eq("model", MODEL_STRONG).gte("fetched_at", dayStart("America/Toronto")).limit(1000);
+  const usd = notedUsd((spent ?? []).map((x) => x.notes));
+  return usd >= STRONG_DAILY_USD ? `the stronger model's budget for today ($${STRONG_DAILY_USD}) is used` : null;
+}
+// An unsure read is recorded (with its cost) but none of its times are stored: what the app shows stays as it was.
+async function storeUnsure(db: SupabaseClient, m: Out, out: Out, hash: string, url: string, kind: string, today: string, notePrefix = "") {
+  const { data: src } = await db.from("sources").insert({ mosque_id: m.id, kind, url, raw_hash: hash, confidence: out.confidence, model: MODEL, needs_review: true,
+    notes: `${notePrefix}UNSURE, not stored: ${out._unsure}. ${out.notes ?? ""}${readMark(false)}${usageNote(out)}` }).select("id").single();
+  return { status: "unsure", model: MODEL, usage: usageSum(out), source_id: src?.id, rows: 0, rules: 0, jumuah: 0, confidence: out.confidence, needs_review: true, notes: out.notes,
+    stored_as: `not stored (unsure: ${out._unsure})`, resolved_today: { date: today, jumuah: [] } };
 }
 const usageNote = (out: Out) => { const u: Usage[] = out._usage ?? []; const usd = u.reduce((a, x) => a + (x.usd ?? 0), 0);
   return u.length ? ` [Model: ${u.map((x) => `${x.model} ${x.input} in / ${x.output} out tokens`).join(" + ")}; ≈ $${usd.toFixed(4)}.]` : ""; };
@@ -347,9 +397,11 @@ async function store(db: SupabaseClient, m: Out, out: Out, hash: string, url: st
   const { av, isAdhan } = classify(m, out);
   const needsReview = isAdhan || (out.confidence ?? 0) < 0.8 || (av.verdict === "iqama" && !out.has_iqama);
   const check = av.total ? ` [Adhan check: ${av.close}/${av.total} within 3 min of the calculated adhan, ${av.early} before it → ${isAdhan ? "held back as adhan" : "stored as iqama"}.]` : "";
+  // Rules strong-read-limit, read-economy: each read records whether it found daily times, so fruitless ones are not repeated.
+  const daily = !isAdhan && coversAhead(out, today), mark = readMark(daily || !!out._audit);
   const { data: src } = await db.from("sources").insert({
     mosque_id: m.id, kind, url: out.source_url ?? url, raw_hash: hash,
-    confidence: out.confidence, model: (out._usage ?? []).at(-1)?.model ?? MODEL, notes: notePrefix + (out.notes ?? "") + check + usageNote(out), needs_review: needsReview,
+    confidence: out.confidence, model: (out._usage ?? []).at(-1)?.model ?? MODEL, notes: notePrefix + (out.notes ?? "") + check + mark + usageNote(out), needs_review: needsReview,
   }).select("id").single();
   const sid = src!.id;
 
@@ -391,7 +443,7 @@ async function store(db: SupabaseClient, m: Out, out: Out, hash: string, url: st
 
   return { status: "ok", provider: (out._usage ?? []).map((x: Usage) => viaOpenRouter(x.model) ? "openrouter" : "anthropic").join("+"), model: (out._usage ?? []).at(-1)?.model ?? MODEL, usage: usageSum(out), source_id: sid, rows: rows.length, rules: rules.length, jumuah: jum.length,
     confidence: out.confidence, needs_review: needsReview, notes: out.notes, stored_as: isAdhan ? "held back (times match the adhan)" : "iqama",
-    adhan_check: av, resolved_today: resolvedFor(out, today, isAdhan) };
+    adhan_check: av, covers_ahead: daily, resolved_today: resolvedFor(out, today, isAdhan) };
 }
 
 // Rule daily-targets: mosques the Browser Scout should read today — every active mosque with a website (new ones
@@ -401,13 +453,16 @@ async function store(db: SupabaseClient, m: Out, out: Out, hash: string, url: st
 // refused too (SITE CLOSED) in the last 7 days. Reads made in a person's browser do not count as automated reads.
 async function browserTargets(db: SupabaseClient) {
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto" }).format(new Date());
-  const [{ data: ms }, { data: rows }, { data: rules }, { data: srcs }, { data: feeds }] = await Promise.all([
+  const [{ data: ms }, { data: rows }, { data: rules }, { data: srcs }, { data: feeds }, { data: unsure }] = await Promise.all([
     db.from("mosques").select("id,name,website,community,jumuah_only,geom,tz").eq("active", true).not("website", "is", null),
     db.from("iqama_rows").select("mosque_id,prayer").eq("date", today).eq("quarantined", false).limit(5000),
     db.from("iqama_rules").select("mosque_id,prayer").lte("valid_from", today).or(`valid_to.is.null,valid_to.gte.${today}`).limit(5000),
     db.from("sources").select("mosque_id,fetched_at,notes").eq("kind", "browser").order("fetched_at", { ascending: false }).limit(5000),
     db.from("sources").select("mosque_id").eq("kind", "platform_api").gte("fetched_at", new Date(Date.now() - 36 * 36e5).toISOString()),
+    db.from("sources").select("mosque_id,fetched_at").eq("kind", "website").like("notes", "UNSURE%").gte("fetched_at", new Date(Date.now() - 7 * 864e5).toISOString()).order("fetched_at", { ascending: false }).limit(1000),
   ]);
+  // Rule plain-first-model: a page the plain reader was unsure of is read in the browser next, even if older times still cover today.
+  const handed = new Map<string, string>(); for (const x of unsure ?? []) if (!handed.has(x.mosque_id)) handed.set(x.mosque_id, x.fetched_at);
   const fed = new Set((feeds ?? []).map((x) => x.mosque_id));   // rule direct-feeds: read from their own feed today
   const cov = new Map<string, Set<string>>();
   for (const x of [...(rows ?? []), ...(rules ?? [])]) { const s = cov.get(x.mosque_id) ?? new Set(); s.add(x.prayer); cov.set(x.mosque_id, s); }
@@ -422,9 +477,10 @@ async function browserTargets(db: SupabaseClient) {
   const all = (ms ?? []).map((m) => ({ ...m, covered: m.jumuah_only ? 5 : cov.get(m.id)?.size ?? 0, last_browser: lastBrowser.get(m.id)?.at ?? null, bot: !!lastBrowser.get(m.id)?.bot }));
   const blocked = all.filter((m) => m.bot && m.last_browser && Date.parse(m.last_browser) > botWait && m.covered < 5);
   const week = Date.now() - 7 * 864e5;
+  const waitsForBrowser = (m: { id: string; last_browser: string | null }) => handed.has(m.id) && (!m.last_browser || Date.parse(m.last_browser) < Date.parse(handed.get(m.id)!));
   const targets = all.filter((m) => !blocked.includes(m) && !(fed.has(m.id) && (!m.last_browser || Date.parse(m.last_browser) > week)))
-    .filter((m) => m.covered < 5 || (m.last_browser && Date.parse(m.last_browser) < stale))
-    .map((m) => ({ ...m, reason: m.covered < 5 ? `missing ${5 - m.covered} prayer(s) today` : "browser refresh (every 3 days)" }))
+    .filter((m) => m.covered < 5 || (m.last_browser && Date.parse(m.last_browser) < stale) || waitsForBrowser(m))
+    .map((m) => ({ ...m, reason: m.covered < 5 ? `missing ${5 - m.covered} prayer(s) today` : waitsForBrowser(m) ? "the plain reader was unsure" : "browser refresh (every 3 days)" }))
     .sort((a, b) => Number(a.community !== "sunni") - Number(b.community !== "sunni") || a.name.localeCompare(b.name));
   const computer = all.filter((m) => m.bot && m.last_browser && Date.parse(m.last_browser) > Date.now() - 8 * 864e5)
     .filter((m) => { const pc = lastPc.get(m.id); return !(pc?.closed && Date.parse(pc.at) > botWait) && !(m.jumuah_only && pc && Date.parse(pc.at) > stale); });
@@ -498,7 +554,15 @@ Deno.serve(async (req) => {
       // Rule shown-date: a screenshot shows the day it was taken, so it is read as of that day (a "Friday Prayers,
       // November 6" block in a 4 Nov screenshot is still ahead, even when the fixture is re-read weeks later).
       const asOf = shot && /^\d{4}-\d{2}-\d{2}$/.test(String(body.taken ?? "")) ? String(body.taken) : today;
-      const out = await extract(m, intro, label(m), asOf, { images, docs }, !shot && !pc);
+      const att: Att = { images, docs, key: AN_KEY_BROWSER };
+      const fit = await fitDocs<Att["docs"][number]>(docs, (d) => countTokens(intro, label(m), asOf, { ...att, docs: d }, !shot && !pc), MAX_PROMPT);
+      att.docs = fit.docs;
+      if (docs.length && !fit.docs.length && !images.length && !hasTimes(text)) return Response.json({ error: `the PDF is too large to read (rule prompt-limit: ${fit.dropped})` }, { status: 413 });
+      // The answer-key check, test fixtures and a person's own screenshot or browser read always get the full reading.
+      const free = !!body.dry || !!body.check || shot || pc;
+      const out = await extract(m, intro, label(m), asOf, att, !shot && !pc, () => free ? Promise.resolve(null) : strongGate(db, m, "browser"));
+      if (fit.dropped) out.notes = `${out.notes ?? ""} [PDF not sent: ${fit.dropped}.]`.trim();
+      if (out._unsure) return Response.json(await storeUnsure(db, m, out, hash, body.url ?? m.website, "browser", today));
       checkMaghrib(m, out);
       checkJumuah(out);
       if (body.dry) {   // test fixture: read with every rule, write nothing
@@ -512,6 +576,15 @@ Deno.serve(async (req) => {
     }
 
     if (!m.website) return Response.json({ error: "mosque has no website" }, { status: 400 });
+    // This mode is open to the public key the app ships, so it can never be made to spend: "force" needs a trusted caller, and
+    // the day's plain reads are capped (rule daily-budget).
+    if (body.force && !await trusted(req, db)) return Response.json({ error: "force is not allowed" }, { status: 403 });
+    if (!body.force) {
+      const { count: readsToday } = await db.from("sources").select("id", { count: "exact", head: true }).eq("kind", "website").gte("fetched_at", dayStart("America/Toronto"));
+      if ((readsToday ?? 0) >= PLAIN_READS_PER_DAY) return Response.json({ status: "today's plain reads are used up (rule daily-budget)" });
+      const { data: recent } = await db.from("sources").select("fetched_at,notes").eq("mosque_id", m.id).eq("kind", "website").order("fetched_at", { ascending: false }).limit(10);
+      if (plainWaits((recent ?? []) as StrongRead[], new Date())) return Response.json({ status: "no daily times in its last plain reads; the Browser Scout reads it, and this reader once a week" });
+    }
     const fed = !body.force && await fedDirect(db, m.id);
     if (fed) {   // rule direct-feeds: Claude reads it once a week only
       const { data: lastRead } = await db.from("sources").select("fetched_at").eq("mosque_id", m.id).in("kind", ["website", "browser"]).order("fetched_at", { ascending: false }).limit(1).maybeSingle();
@@ -522,20 +595,29 @@ Deno.serve(async (req) => {
         .like("notes", "DIRECT PAGE%").gte("fetched_at", new Date(Date.now() - 36 * 36e5).toISOString());
       if ((paged ?? 0) > 0) return Response.json({ status: "read directly by the Browser Scout" });
     }
-    const { text, urls, docs } = await collect(m.website);
+    const page = await collect(m.website), { urls, docs } = page;
+    const text = focusText(page.text);   // rule focus-text: news, menus and donation appeals are neither sent nor count as a change
     if (!body.force && !docs.length && !hasTimes(text)) return Response.json({ status: "no prayer times in the plain page; the Browser Scout reads it" });
     const hash = await sha256(text + docs.map((d) => d.data.slice(0, 4000)).join("|"));
-    const { data: last } = await db.from("sources").select("raw_hash").eq("mosque_id", m.id).eq("kind", "website").order("fetched_at", { ascending: false }).limit(1).maybeSingle();
+    const { data: last } = await db.from("sources").select("raw_hash,fetched_at").eq("mosque_id", m.id).eq("kind", "website").order("fetched_at", { ascending: false }).limit(1).maybeSingle();
     // Rule unchanged-but-today: an unchanged page is skipped only when the mosque already has times for today (dated
     // rows, or a standing rule that covers today). Sites that show only "today's" times (Masjid Al-Farooq) often keep
     // the same text day after day, and skipping them left today with no times at all.
+    // Read once already today (Toronto), an unchanged page would only give the same answer again: the 4:30 and 9:00 am
+    // catch-up runs skip it.
     if (!body.force && last?.raw_hash === hash) {
+      if (new Intl.DateTimeFormat("en-CA", { timeZone: m.tz }).format(new Date(last.fetched_at)) === today) return Response.json({ status: "unchanged since it was read earlier today" });
       const { count: rowsToday } = await db.from("iqama_rows").select("mosque_id", { count: "exact", head: true }).eq("mosque_id", m.id).eq("date", today);
       const { count: rulesToday } = await db.from("iqama_rules").select("mosque_id", { count: "exact", head: true }).eq("mosque_id", m.id)
         .lte("valid_from", today).or(`valid_to.is.null,valid_to.gte.${today}`);
       if ((rowsToday ?? 0) > 0 || (rulesToday ?? 0) > 0) return Response.json({ status: "unchanged" });
     }
-    const out = await extract(m, text, label(m), today, { images: [], docs }, false);
+    const fit = await fitDocs(docs, (d) => countTokens(text, label(m), today, { images: [], docs: d }, false), MAX_PROMPT);
+    if (docs.length && !fit.docs.length && !hasTimes(text)) return Response.json({ status: `the site's only timetable is a PDF too large to read (rule prompt-limit: ${fit.dropped})` });
+    const out = await extract(m, text, label(m), today, { images: [], docs: fit.docs }, false, () => body.force ? Promise.resolve(null)
+      : fit.docs.length ? strongGate(db, m, "website") : Promise.resolve("the Browser Scout reads it next, with screenshots (rule plain-first-model)"));
+    if (fit.dropped) out.notes = `${out.notes ?? ""} [PDF not sent: ${fit.dropped}.]`.trim();
+    if (out._unsure) return Response.json(await storeUnsure(db, m, out, hash, urls[0], "website", today));
     checkMaghrib(m, out);
     checkJumuah(out);
     if (fed) await auditFeed(db, m, out, today);

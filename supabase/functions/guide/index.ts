@@ -47,14 +47,25 @@ function haversine(a: [number, number], b: [number, number]) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
+const estimate = (origin: [number, number], dests: [number, number][], mode: string) => {
+  const speed = mode === "walking" ? 5 : mode === "bicycling" ? 15 : mode === "transit" ? 18 : 30; // km/h, urban, with a 1.3 road factor
+  return dests.map((d) => Math.round(haversine(origin, d) * 1.3 / 1000 / speed * 60));
+};
+// Google charges for every mosque in every request, so (when a key is set) only the GOOGLE_MAX nearest are asked for, the rest
+// are estimated, and a refusal (quota or key) falls back to estimates instead of breaking the app.
+const GOOGLE_MAX = Number(Deno.env.get("GUIDE_GOOGLE_MAX") ?? 6);
 async function etas(origin: [number, number], dests: [number, number][], mode: string): Promise<number[]> {
-  if (!GKEY || dests.length === 0) {
-    const speed = mode === "walking" ? 5 : mode === "bicycling" ? 15 : mode === "transit" ? 18 : 30; // km/h, urban, with a 1.3 road factor
-    return dests.map((d) => Math.round(haversine(origin, d) * 1.3 / 1000 / speed * 60));
-  }
+  const est = estimate(origin, dests, mode);
+  if (!GKEY || dests.length === 0) return est;
+  const near = dests.map((_, i) => i).sort((a, b) => est[a] - est[b]).slice(0, GOOGLE_MAX);
+  try { (await googleEtas(origin, near.map((i) => dests[i]), mode)).forEach((v, k) => { est[near[k]] = v; }); }
+  catch (e) { console.error("Google travel times refused, estimates used:", String(e).slice(0, 200)); }
+  return est;
+}
+async function googleEtas(origin: [number, number], dests: [number, number][], mode: string): Promise<number[]> {
   const r = await fetch("https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Goog-Api-Key": GKEY, "X-Goog-FieldMask": "originIndex,destinationIndex,duration,condition" },
+    headers: { "Content-Type": "application/json", "X-Goog-Api-Key": GKEY!, "X-Goog-FieldMask": "originIndex,destinationIndex,duration,condition" },
     body: JSON.stringify({
       origins: [{ waypoint: { location: { latLng: { latitude: origin[0], longitude: origin[1] } } } }],
       destinations: dests.map((d) => ({ waypoint: { location: { latLng: { latitude: d[0], longitude: d[1] } } } })),
@@ -186,7 +197,9 @@ Deno.serve(async (req) => {
     if (!cands.length) return { pool: [] as Scored[], uniq, noData, withData, windowEnd };
 
     // ETAs in one call.
-    const eta = await etas([lat, lng], uniq.map((m) => [m.lat, m.lng] as [number, number]), mode);
+    // Once every jama'ah is more than 10 min gone, no travel time can change the answer: Google is not asked.
+    const places = uniq.map((m) => [m.lat, m.lng] as [number, number]);
+    const eta = cands.every((c) => c.iqama < nowM - 10) ? estimate([lat, lng], places, mode) : await etas([lat, lng], places, mode);
     const etaBy = Object.fromEntries(uniq.map((m, i) => [m.id, eta[i]]));
 
     const scored: Scored[] = cands.map((c) => {

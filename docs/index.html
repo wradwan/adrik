@@ -331,7 +331,11 @@ $("demo").addEventListener("click", () => { pos = DEMO; approx = false; run(); }
 $("go").addEventListener("click", (e) => { if ($("go").getAttribute("aria-disabled") === "true") e.preventDefault(); });
 applyLang();
 run();
-setInterval(() => { if (pos) run(); }, 5 * 60 * 1000);
+// Refreshed every 5 minutes only while someone is looking; a tab brought back to the front refreshes at once if it is older.
+let ranAt = Date.now();
+const refresh = () => { if (pos && !document.hidden && Date.now() - ranAt >= 5 * 60 * 1000 - 1000) { ranAt = Date.now(); run(); } };
+setInterval(refresh, 5 * 60 * 1000);
+document.addEventListener("visibilitychange", refresh);
 </script>
 </body>
 </html>
